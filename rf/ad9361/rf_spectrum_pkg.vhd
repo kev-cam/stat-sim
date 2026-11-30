@@ -95,6 +95,28 @@ package rf_spectrum_pkg is
     function arena_hear_td_now(i : natural; drv : rf_spectrum_vector; pos : rf_position_vector;
                                plat : integer_vector) return rf_spectrum;
 
+    -- The air of Wi-Fi stations (rf/wifi): the same arena with its delays in time, on the grid of a
+    -- 20 MHz channel sampled at 20 MS/s.  Its lines are 312.5 kHz apart, the OFDM subcarrier spacing,
+    -- and an event is 3.2 us of samples; channels 5 MHz apart are 16 lines apart.  A band of its own,
+    -- because signals of two grids cannot be added line by line: the Bluetooth radios of ism2g4_td
+    -- (500 kHz, 2 us) are not in it, though at 2.4 GHz they would be in the same air.
+    --
+    -- Its antennas have a third place, `tune`: the carrier their station listens on.  What an antenna
+    -- hears is put together on that carrier's grid: every sender is moved to it first (whole lines; one
+    -- that is 10 MHz or more off is outside the grid and adds nothing), so that what a station gets of
+    -- its own channel does not depend on who else is on the air, or in which order.  arena_hear_td_now
+    -- adds on the first sender's grid, where a sender far off channel takes the others with it.
+    subtype rf_air_wifi is rf_spectrum;
+    attribute resolution of rf_air_wifi : subtype is "arena";
+    attribute resolution_func of rf_air_wifi : subtype is "arena_hear_wifi_now";
+    attribute arena_place of rf_air_wifi : subtype is "pos:rf_position:rf_position_vector,plat:integer:integer_vector,tune:real:real_vector";
+    attribute arena_band of rf_air_wifi : subtype is "wifi20_td";
+    attribute arena_delay of rf_air_wifi : subtype is "wifi_space_delay";
+    function arena_hear_wifi_now(i : natural; drv : rf_spectrum_vector; pos : rf_position_vector;
+                                 plat : integer_vector; tune : real_vector) return rf_spectrum;
+    function wifi_space_delay(i, j : natural; pos : rf_position_vector; plat : integer_vector;
+                              tune : real_vector) return time;
+
     function spec_silent(seq : positive) return rf_spectrum;
     function spec_is_silent(s : rf_spectrum) return boolean;
     function spec_power(s : rf_spectrum) return real;                      -- W, all lines
@@ -467,6 +489,29 @@ package body rf_spectrum_pkg is
             end if;
         end loop;
         return acc;
+    end function;
+
+    function arena_hear_wifi_now(i : natural; drv : rf_spectrum_vector; pos : rf_position_vector;
+                                 plat : integer_vector; tune : real_vector) return rf_spectrum is
+        variable acc : rf_spectrum := spec_silent(1);
+        variable s : rf_spectrum;
+    begin
+        for j in drv'range loop
+            if j /= i and not (plat(i) /= 0 and plat(i) = plat(j)) then
+                s := spec_friis_td(drv(j), rf_distance(pos(i), pos(j)));
+                if tune(i) > 0.0 then
+                    s := spec_regrid(s, tune(i), 0.0);      -- onto the listener's grid, before it is added
+                end if;
+                acc := spec_add(acc, s, 0.0);
+            end if;
+        end loop;
+        return acc;
+    end function;
+
+    function wifi_space_delay(i, j : natural; pos : rf_position_vector; plat : integer_vector;
+                              tune : real_vector) return time is
+    begin
+        return free_space_delay(i, j, pos, plat);
     end function;
 
     impure function wire_hear(i : natural; drv : rf_spectrum_vector) return rf_spectrum is

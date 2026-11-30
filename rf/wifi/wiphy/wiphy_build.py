@@ -116,9 +116,11 @@ def file_lists(src):
 
 
 class Build:
-    def __init__(self, src, nvc_build, work, verbose=True):
+    def __init__(self, src, nvc_build, work, verbose=True, std="2008"):
+        """std: the standard the libraries are analysed for; 2040 (nvc's spectral event-driven mode) for
+        the modem as stations in the arena (wiphy_arena.py)."""
         self.src, self.work, self.verbose = src, os.path.abspath(work), verbose
-        self.nvc = [os.path.join(nvc_build, "bin", "nvc"), "--std=2008", "-H", "1g",
+        self.nvc = [os.path.join(nvc_build, "bin", "nvc"), "--std=" + std, "-H", "1g",
                     "-L", os.path.join(nvc_build, "lib"), "-L", self.work]
         os.makedirs(self.work, exist_ok=True)
         self.applied = []

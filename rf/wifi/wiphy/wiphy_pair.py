@@ -126,6 +126,39 @@ class HostPacket:
             self.t, self.kind, {2: "acknowledged", 3: "no acknowledgement"}.get(self.kind, "?"), self.cookie, self.rate)
 
 
+def dac_bursts(who, rows):
+    """The transmissions in a station's DAC words, rows of (clock, i, q): a gap of more than four clocks
+    parts two of them."""
+    out, at = [], 0
+    while at < len(rows):
+        end = at
+        while end + 1 < len(rows) and rows[end + 1][0] - rows[end][0] <= 4:
+            end += 1
+        seg = rows[at:end + 1]
+        x = np.array([complex(i, q) for _, i, q in seg])
+        nz = np.nonzero(np.abs(x) > 0)[0]
+        if len(nz):
+            out.append(Burst(who, seg[nz[0]][0], x[nz[0]:nz[-1] + 1]))
+        at = end + 1
+    return out
+
+
+def host_packets(path):
+    """What a host's log (wiphy_host: "RX <clock> <sop> <eop> <word>") holds, as HostPackets."""
+    pk, cur = [], None
+    for l in open(path):
+        t = l.split()
+        if not t or t[0] != "RX":
+            continue
+        if t[2] == "1" or cur is None:
+            cur = [int(t[1]), []]
+        cur[1].append(int(t[4], 16))
+        if t[3] == "1":
+            pk.append(HostPacket(cur[0], cur[1]))
+            cur = None
+    return pk
+
+
 class Scenario:
     def __init__(self, stations=1, gain=2.17, noise=2.0, level=1000.0):
         self.stations, self.gain, self.noise, self.level = stations, gain, noise, level
@@ -198,32 +231,9 @@ class Result:
                 self.ota.append((int(t[2]) / US, int(t[1]), int(t[3])))
         self.bursts = [Burst("ref", c0, x, known=(rate, psdu)) for c0, x, rate, psdu in sc.injected]
         for s, rows in per.items():
-            at = 0
-            while at < len(rows):
-                end = at
-                while end + 1 < len(rows) and rows[end + 1][0] - rows[end][0] <= 4:
-                    end += 1
-                seg = rows[at:end + 1]
-                x = np.array([complex(i, q) for _, i, q in seg])
-                nz = np.nonzero(np.abs(x) > 0)[0]
-                if len(nz):
-                    self.bursts.append(Burst(s, seg[nz[0]][0], x[nz[0]:nz[-1] + 1]))
-                at = end + 1
+            self.bursts += dac_bursts(s, rows)
         self.bursts.sort(key=lambda b: b.c0)
-        self.host = []
-        for s in range(sc.stations):
-            pk, cur = [], None
-            for l in open(os.path.join(d, "sta%d.log" % s)):
-                t = l.split()
-                if t[0] != "RX":
-                    continue
-                if t[2] == "1" or cur is None:
-                    cur = [int(t[1]), []]
-                cur[1].append(int(t[4], 16))
-                if t[3] == "1":
-                    pk.append(HostPacket(cur[0], cur[1]))
-                    cur = None
-            self.host.append(pk)
+        self.host = [host_packets(os.path.join(d, "sta%d.log" % s)) for s in range(sc.stations)]
 
     def after(self, burst, who=None, within_us=400.0):
         """The first transmission that starts after `burst` ends (from `who`, if given)."""
@@ -267,6 +277,13 @@ def whole_frames(rep, res, name="whole frames"):
     rep.add(not short, name, detail)
 
 
+def said(b):
+    """A transmission in a few words, for a line of the report."""
+    if b.ok and b.frame.name == "ACK":
+        return "an ACK to %s" % mac(b.frame.addr1)
+    return repr(b).split("  ", 2)[-1].strip()
+
+
 def to_dut(octets, seq=1, frm=TESTER, to=DUT_MAC, payload=None):
     """A data frame for the modem, `octets` long with its FCS, from a station to its access point."""
     rng = np.random.default_rng(100 + seq)
@@ -287,7 +304,12 @@ def run_ack(build, rep, verbose):
              ("bad FCS", to_dut(100, seq=22)[:-1] + b"\x00", 24, False),
              ("probe request", wifi_mac.probe_request(TESTER, b"net", seq=23)[:4] + DUT_MAC + wifi_mac.probe_request(TESTER, b"net", seq=23)[10:-4], 6, True),
              ("long frame", to_dut(1536, seq=24), 54, True),
-             ("shortest data", to_dut(28, seq=25), 54, True)]
+             ("shortest data", to_dut(28, seq=25), 54, True),
+             # frames an access point sends (From DS: receiver, BSSID, source): one to the modem, and two of
+             # a BSS that bears the modem's own address, to another station and to all
+             ("from an AP", wifi_mac.data(DUT_MAC, TESTER, OTHER, b"\x77" * 40, 44, from_ds=True, seq=26), 24, True),
+             ("its BSS, another", wifi_mac.data(OTHER, TESTER, DUT_MAC, b"\x78" * 40, 44, from_ds=True, seq=27), 24, False),
+             ("its BSS, to all", wifi_mac.data(BROADCAST, TESTER, DUT_MAC, b"\x79" * 40, 0, from_ds=True, seq=28), 24, False)]
     for name, psdu, rate, expect in extra:
         if name == "probe request":
             psdu = psdu + wifi_mac.fcs(psdu)
@@ -307,7 +329,8 @@ def run_ack(build, rep, verbose):
         got = [p for p in res.host[0] if p.kind == 1 and p.octets == psdu]
         if expect:
             ok = nxt is not None and nxt.ok and nxt.frame.fcs_ok and nxt.frame.name == "ACK" and nxt.frame.addr1 == psdu[10:16]
-            detail = "no acknowledgement" if nxt is None else repr(nxt).split("  ", 2)[-1].strip()
+            detail = ("no acknowledgement" if nxt is None else "SENT " + said(nxt)) + (
+                "; host got the frame: %s" % ("yes" if got else "no"))
             if ok:
                 gap = nxt.start - ref.end
                 gaps.append(gap)
@@ -316,7 +339,7 @@ def run_ack(build, rep, verbose):
                 ok = bool(got)
             rep.add(ok, name, detail)
         else:
-            rep.add(nxt is None, name, ("nothing sent" if nxt is None else "SENT " + repr(nxt).split("  ", 2)[-1].strip())
+            rep.add(nxt is None, name, ("nothing sent" if nxt is None else "SENT " + said(nxt))
                     + "; host got the frame: %s" % ("yes" if got else "no"))
     if gaps:
         rep.add(all(abs(g - 16.0) <= 0.9 for g in gaps), "sifs",

@@ -785,12 +785,18 @@ top (as in an2597_link).
 A start on Wi-Fi along the lines of cc2652r/.  The reference is in Python: `wifi_phy.py` is the 20 MHz
 OFDM physical layer, 6 to 54 Mb/s, encoder and decoder, and `wifi_mac.py` the frames, the FCS and the
 intervals.  `wifi/wiphy/` builds Nuand's bladeRF-wiphy, an 802.11a/g modem in VHDL (GPL-2.0, not part
-of this repository), whole in nvc and puts it on a wire with frames from the reference.  There is no
-radio model, arena or spectral event round it yet: the modem is at its converters' samples.
+of this repository), whole in nvc and puts it on a wire with frames from the reference; and then in
+an arena, behind the chip model of ad9361/ (the bladeRF 2.0 micro's radio is an AD9361) and an
+antenna, with the reference's station some metres away.  The arena is the one with its delays in
+time, in a band of its own: `rf_air_wifi` (rf_spectrum_pkg), on the grid of a 20 MHz channel at
+20 MS/s.  `wifi_air_pkg.vhd` carries a stream of samples through it 64 at a time and takes the sum of
+several senders apart again at a receiver, each in its own time; one simulation, or one per station.
 
-    wifi_phy.py check                        the physical layer's own checks
-    wifi_mac.py check                        the frame formats and the intervals
-    wiphy/wiphy_pair.py --work <dir> all     the modem against the reference (needs a bladeRF-wiphy checkout)
+    wifi_phy.py check                         the physical layer's own checks
+    wifi_mac.py check                         the frame formats and the intervals
+    wifi_air_check.py --work <dir>            the Wi-Fi arena against free space, sample by sample
+    wiphy/wiphy_pair.py --work <dir> all      the modem against the reference on a wire (needs a bladeRF-wiphy checkout)
+    wiphy/wiphy_arena.py --work <dir> all     ... and in the arena: distances, levels, hidden stations, carrier offsets
 
 ## Federation -- the same spectral simulation split across the arena
 
