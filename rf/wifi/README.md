@@ -474,9 +474,13 @@ And in the tools:
   (`nvc_vhpi_get_port_map_nets`; test `resolver1`), for generates, block statements and what is
   nested in them, and follows an alias or a block's port to its signal.  The pins that an
   architecture's port maps leave open turned out to be one net as well, called "open"; each is a
-  net of its own now.  The benches here keep their feeds as a vector in the architecture, which an
-  nvc from before the repair gets right too; written the natural way they give the same files with
-  the repaired one.
+  net of its own now.  Which part of a signal a pin is on, nvc still read off the port map as it
+  is written: an index it could not evaluate without running the design (one by a function, say)
+  made one net of all such pins of a signal, and every slice was one net.  Since 9336956a0 the
+  part is what the simulator's kernel joined the pin's port to, whatever the port map's words
+  (test `resolver2`), and the plugin says where it still has to go by the spelling.  The benches
+  here keep their feeds as a vector in the architecture, which an nvc from before the repairs
+  gets right too; written the natural way they give the same files with the repaired one.
 - **An arena that adds on the first sender's grid loses the others** when that sender is 10 MHz or
   more off (`arena_hear_td_now`, which the Bluetooth radios' band uses): a station far off channel
   can take a receiver's own channel away, and which one does depends on the order of the stations.
