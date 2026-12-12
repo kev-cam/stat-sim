@@ -24,10 +24,18 @@ use ieee.math_real.all;
 
 package statsim_disc_pkg is
 
+    -- The probabilities are piecewise-linear signals: between two scheduled
+    -- transactions a read gives the value interpolated between them, and
+    -- events happen only at the transactions themselves.  The attribute is
+    -- what nvc (2026-12 on) keys on; other simulators ignore it and step.
+    subtype probability is real;
+    attribute pwl : boolean;
+    attribute pwl of probability : subtype is true;
+
     type prob_load is record
-        p0    : real;   -- FWD: P(clean 0)
-        p1    : real;   -- FWD: P(clean 1)
-        px    : real;   -- FWD: P(invalid/metastable)   (p0+p1+px = 1 for a driver)
+        p0    : probability;   -- FWD: P(clean 0)
+        p1    : probability;   -- FWD: P(clean 1)
+        px    : probability;   -- FWD: P(invalid/metastable)   (p0+p1+px = 1 for a driver)
         gdrv  : real;   -- FWD: drive conductance 1/R_drive (S); 0 => pure load (no vote)
         cload : real;   -- BWD: capacitance this port adds to the node (F); additive
         rwire : real;   -- BWD: lumped series wire R for this net (ohm)

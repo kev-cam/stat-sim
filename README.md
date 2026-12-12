@@ -128,6 +128,15 @@ Two things make the metastable flop pure-event-driven (`nvcgen.py`):
 - **Setup/hold aperture is the `d'last_event` attribute** — a violation is just
   "data changed within `TSETUP` of the sampling clock edge."
 
+The probabilities `p0/p1/px` of `prob_load` are of the subtype `probability`,
+which carries the attribute `pwl`. Under nvc that makes them **piecewise-linear**:
+a read between two scheduled transactions gives the interpolated value (a clock
+edge sampling data mid-transition sees a mix — the timing hazard stat-sim tests
+for), while events, and so combinational logic, still happen only at the
+transactions. Resolved nets ramp too: their points are the drivers', their value
+there what `resolve_pl` gives. A waveform dump (`--format=svcd`) records the
+ramps, which Surfer shows as they are. Other simulators ignore the attribute.
+
 This is the *same* nvc digital runtime as `simetrix_cosim`, but run **stand-alone
 without the Xyce analog master** — fast enough for whole-chip CDC.
 
