@@ -23,7 +23,7 @@ the physical delay of every path), runs it and tabulates what the devices report
 
 --nvc-build (or NB): an nvc build with the arena support (lib/sv2vhdl/libresolver.so, libarena.so).
 --wave STORE: the run's waveforms as a Super-VCD store (nvc --format=svcd), the spectra on the chips'
-pins included (pin_in, what a chip hears; pin_out, what it sends); a federated run writes one store per
+pins included (ant'driver, what a chip sends; ant'other, what it is handed); a federated run writes one store per
 simulation, STORE-<name>.svcd.  Open it in Surfer (surfer-ams) and show a pin's spectrum with
 `spectrum_add <scope>` or the hierarchy's "Show spectrum".
 """

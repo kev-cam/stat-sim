@@ -85,17 +85,17 @@ designs send whitened LE 1M packets only, and have no test mode.
 ## Seeing the air
 
 `--wave STORE` has nvc write the run to a Super-VCD store (`--format=svcd`, which needs an nvc
-that has it), with the spectra on each chip's pin: `pin_in`, what the chip hears, and `pin_out`,
-what it sends (nvc does not dump `ant'driver`, so the chip copies it to `pin_out`; nothing reads
-it).  A federated run writes one store per simulation, `STORE-side_a.svcd` and so on.  Each
-spectrum is an `rf_spectrum` record of 64 lines and two polarisations, an event every 2 us while
-anybody sends; the connect pass of the tester (`--events 10 --time 0.25`) makes a store of about
-9 MB and runs no slower.
+that has it and dumps the implicit signals 'driver and 'other), with the spectra on each pin:
+`ant'driver`, what a chip sends, and `ant'other`, what it is handed (`pin_in` is the chip's copy
+of `ant'other`); likewise the antennas' `feed` and `air`.  A federated run writes one store per
+simulation, `STORE-side_a.svcd` and so on.  Each spectrum is an `rf_spectrum` record of 64 lines
+and two polarisations, an event every 2 us while anybody sends; the connect pass of the tester
+(`--events 10 --time 0.25`) makes a store of about 13 MB and takes 4.7 s instead of 3.9 s.
 
 Surfer (surfer-ams) shows such a record in its spectrum pane: right-click it in the hierarchy and
 take "Show spectrum", or
 
-    surfer STORE -C 'spectrum_add resolved_ble_link.dut.side_b.cc_b.chip_b.pin_in; spectrum_mode waterfall'
+    surfer STORE -C "spectrum_add resolved_ble_link.dut.side_b.cc_b.chip_b.ant'other; spectrum_mode waterfall"
 
 The pane has the spectrum in force at the cursor (dBm against frequency; the GFSK tone a line
 either side of the carrier) and a waterfall of the visible time range, where a connection's
