@@ -68,6 +68,7 @@ Global options go before the subcommand.
     --fed                                       also as two simulations sharing the arena
     --accel                                     the translated design as one compiled model
     --ppm A B, --power DBM, connect --dist M    crystal errors, transmit power, distance
+    --wave STORE                                the run's waveforms as a Super-VCD store (see below)
 
 A typical run of an outside design:
 
@@ -80,6 +81,25 @@ the summary passes and a federated run gave the same lines.
 
 In `scan` the device under test is the scanner.  In `range` it must be the CC2652R: the outside
 designs send whitened LE 1M packets only, and have no test mode.
+
+## Seeing the air
+
+`--wave STORE` has nvc write the run to a Super-VCD store (`--format=svcd`, which needs an nvc
+that has it), with the spectra on each chip's pin: `pin_in`, what the chip hears, and `pin_out`,
+what it sends (nvc does not dump `ant'driver`, so the chip copies it to `pin_out`; nothing reads
+it).  A federated run writes one store per simulation, `STORE-side_a.svcd` and so on.  Each
+spectrum is an `rf_spectrum` record of 64 lines and two polarisations, an event every 2 us while
+anybody sends; the connect pass of the tester (`--events 10 --time 0.25`) makes a store of about
+9 MB and runs no slower.
+
+Surfer (surfer-ams) shows such a record in its spectrum pane: right-click it in the hierarchy and
+take "Show spectrum", or
+
+    surfer STORE -C 'spectrum_add resolved_ble_link.dut.side_b.cc_b.chip_b.pin_in; spectrum_mode waterfall'
+
+The pane has the spectrum in force at the cursor (dBm against frequency; the GFSK tone a line
+either side of the carrier) and a waterfall of the visible time range, where a connection's
+channel hopping shows as a staircase from 2402 MHz on; a click in it moves the cursor there.
 
 ## What the tester checks
 

@@ -57,6 +57,9 @@ architecture spectral of cc2652r is
     -- What the pin hears, as an ordinary signal: the receiver reads the pin at times of its own, and a
     -- process that reads ant'other itself is woken by every event on it, whatever it is waiting for.
     signal pin_in : rf_spectrum := spec_silent(1);
+    -- What the chip sends, as an ordinary signal: nothing reads it, it is there for a waveform dump
+    -- (nvc does not dump ant'driver; ble_nvc.py --wave)
+    signal pin_out : rf_spectrum := spec_silent(1);
 begin
     pin_watch: process (ant'other)
         variable s : rf_spectrum;
@@ -141,6 +144,7 @@ begin
                 pin := (h => time_to_lines(t), v => LINES_ZERO, freq => c_cfg.frequency,
                         df => CC_FS / real(SPEC_N), seq => seq);
                 ant'driver := pin;
+                pin_out <= pin;
                 n := n + SPEC_N;
                 t_next := t_next + CC_T_EVENT;
                 cc_wait_until(t_next);
@@ -148,6 +152,7 @@ begin
             seq := seq + 1;
             pin := spec_silent(seq);
             ant'driver := pin;
+            pin_out <= pin;
             sending <= false;
         end if;
     end process;

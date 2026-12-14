@@ -22,6 +22,10 @@ the physical delay of every path), runs it and tabulates what the devices report
                                              side and the other), which must report the same lines
 
 --nvc-build (or NB): an nvc build with the arena support (lib/sv2vhdl/libresolver.so, libarena.so).
+--wave STORE: the run's waveforms as a Super-VCD store (nvc --format=svcd), the spectra on the chips'
+pins included (pin_in, what a chip hears; pin_out, what it sends); a federated run writes one store per
+simulation, STORE-<name>.svcd.  Open it in Surfer (surfer-ams) and show a pin's spectrum with
+`spectrum_add <scope>` or the hierarchy's "Show spectrum".
 """
 import argparse
 import json
@@ -53,6 +57,8 @@ BENCH = {"cc2652r": ("tb_cc2652r", []), "btle": ("tb_btle_phy_radio", []), "btle
          "bmc": ("tb_ucb_bmc_radio", []), "bmc-txend": ("tb_ucb_bmc_radio", ["-gtx_end=true"])}
 PHY_CODE = {"1m": 1, "2m": 2, "s8": 3, "s2": 4}
 BAND = "ism2g4_td"
+# lines of a spectrum (rf_spectrum_pkg SPEC_N): the arrays --wave dumps
+SPEC_LINES = 64
 
 
 class Build:
@@ -66,6 +72,7 @@ class Build:
             with open(os.path.join(self.nb, "Makefile")) as fh:
                 m = re.search(r"^abs_top_srcdir = (.*)$", fh.read(), re.M)
             self.sv = os.path.join(m.group(1), "lib", "sv2vhdl")
+        self.wave = os.path.abspath(args.wave) if args.wave else None
         self.work = args.work or tempfile.mkdtemp(prefix="ble_nvc_")
         os.makedirs(self.work, exist_ok=True)
         self.env = dict(os.environ, NVC_NO_EVAL_ARENA="1")
@@ -167,9 +174,21 @@ class Build:
                 "-e", "resolved_ble_link")
         return d
 
+    def wave_args(self, name=None):
+        """nvc -r options that dump the run to the store of --wave (that of simulation `name` of a
+        federation); none without --wave"""
+        if not self.wave:
+            return []
+        store = self.wave
+        if name:
+            store = re.sub(r"\.svcd$", "", store) + "-%s.svcd" % name
+        # --dump-arrays: the 64 lines of each spectrum (records of reals), not the longer arrays
+        return ["--format=svcd", "--wave=" + store, "--dump-arrays=%d" % SPEC_LINES]
+
     def run(self, d):
         t0 = time.perf_counter()
-        out = self.sh(d, "-r", "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libarena.so"), "resolved_ble_link")
+        out = self.sh(d, "-r", *self.wave_args(), "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libarena.so"),
+                      "resolved_ble_link")
         return lines_of(out), time.perf_counter() - t0
 
     def federated(self, generics):
@@ -177,9 +196,11 @@ class Build:
         dirs = {}
         for name, role in (("side_a", 1), ("side_b", 2)):
             dirs[name] = self.generate(name, dict(generics, role=str(role)))
-        cmd = self.nvc + ["-r", "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libarena.so"), "resolved_ble_link"]
+        def cmd(name):
+            return self.nvc + ["-r", *self.wave_args(name), "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libarena.so"),
+                               "resolved_ble_link"]
         fed = {"arenas": {"lab": {"vlan": "rf-lab"}}, "bands": {BAND: "lab"},
-               "simulations": [{"name": n, "cwd": d, "gen": os.path.join(d, "gen"), "cmd": cmd} for n, d in dirs.items()]}
+               "simulations": [{"name": n, "cwd": d, "gen": os.path.join(d, "gen"), "cmd": cmd(n)} for n, d in dirs.items()]}
         with open(os.path.join(self.work, "federation.json"), "w") as fh:
             json.dump(fed, fh, indent=1)
         logs = os.path.join(self.work, "logs")
@@ -223,7 +244,7 @@ def cmd_selftest(args):
     b.sh(d, "-a", *b.sources)
     tb, generics = BENCH[b.dut]
     b.sh(d, "-e", tb, *generics)
-    out = b.sh(d, "-r", tb)
+    out = b.sh(d, "-r", *b.wave_args(), tb)
     for m in re.finditer(r"(TB .*)$", out, re.M):
         print(m.group(1))
     m = re.search(r"TB done failures=(\d+)", out)
@@ -364,6 +385,8 @@ def main(argv=None):
     p.add_argument("--sv2vhdl", help="nvc's lib/sv2vhdl source directory (default: from the build's Makefile)")
     p.add_argument("--work", help="working directory (default: a new temporary one)")
     p.add_argument("--heap", default="256m", help="nvc heap (-H)")
+    p.add_argument("--wave", metavar="STORE", help="dump the run to a Super-VCD store (an nvc with --format=svcd), "
+                                                   "the spectra on the chips' pins included")
     p.add_argument("--accel", action="store_true",
                    help="nvc --accel for the translated design (--dut bmc...); needs sv2ghdl's gen_statemachine, "
                         "$GEN_STATEMACHINE if it is not where nvc looks; first run compiles the model, minutes")
