@@ -1,0 +1,23 @@
+# Real-time Wi-Fi: baseband software on a spectral RF model
+
+The transmitter's software stops where its IFFT would start, the receiver's starts where its FFT would have
+ended.  Between them the RF is one complex gain a subcarrier, noise at the radio's noise figure and an EVM floor.
+
+    make
+    python3 wifi_rt.py check      against ../wifi_phy.py, and against the same path over samples (IFFT, delay line, FFT)
+    python3 wifi_rt.py bench      real-time factor, stage by stage
+
+One core of a Threadripper PRO 5955WX (WSL, 2026-12-29), 1500-octet frames, median of 9 runs of 400, us per 4 us symbol:
+
+| Mb/s | transmit | spectral RF | receive | real time | same with samples |
+|---|---|---|---|---|---|
+| 6 | 0.06 | 0.22 | 0.17 | 8.9x | 6.0x |
+| 24 | 0.13 | 0.21 | 0.49 | 4.8x | 3.8x |
+| 54 | 0.18 | 0.21 | 1.20 | 2.5x | 2.2x |
+
+Every listener decoding every 54 Mb/s frame, 16 threads: 16 listeners 1.33x, 32 0.71x.
+
+These are averages.  Single frames took up to twice their air time (the system's scheduling, not looked into), and a
+frame is decoded only once all of it is there: about 73 us at 54 Mb/s, where an acknowledgement is due after 16 us.
+
+Not here: frame detection and timing, carrier offset, overlapping senders, compression, gain control, a MAC.
