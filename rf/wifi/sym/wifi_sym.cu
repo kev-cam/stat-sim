@@ -15,12 +15,18 @@
 //
 // The interface is C, for wifi_sym.py (ctypes).  Array shapes, slowest index first:
 //   X [line][symbol][sender]   Y [line][symbol][listener]   power, err, ref [symbol][listener]
+//
+// With radios (ws_radios, ws_run_radios) a chip stands at each end: its transmitter makes the lines that
+// go into the product from data-port lines, its receiver makes data-port lines of what comes out, by the
+// event model of ../../ad9361/gpu/ad9361_kernels.h, here with the arena's sum taken out of the receiver.
+#include "../../ad9361/gpu/ad9361_kernels.h"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 static const int K = 64;
 
@@ -32,6 +38,20 @@ struct Arena {
     int *wanted;
     cublasHandle_t blas;
     bool have_h;
+    // the radios, if there are any
+    RadioTx *rt;
+    RadioRx *rr;
+    Pair *own;                           // a receiver's own offset and baseband filter
+    AgcCfg *agc;
+    AgcState *state;                     // on the device, or in host_state where the host does the scan
+    AgcCfg *host_cfg;
+    RadioRx *host_rr;
+    AgcState *host_state;
+    float *host_stats, *host_gains;
+    bool host_agc;
+    double *lo;                          // [n][2]: carrier error in line spacings, and in turns per symbol
+    int terms;                           // of the series for the senders' errors
+    float *pre, *stats, *gains;          // [n][smax][64][2], [n][smax][NSB][2], [n][smax][NSB]
 };
 
 static char message[256] = "";
@@ -49,6 +69,13 @@ static __device__ __forceinline__ cuFloatComplex mul(cuFloatComplex a, cuFloatCo
 {
     return make_cuFloatComplex(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
+
+// a thread is one station in one symbol, packed: a block is full however few the stations
+#define EVENT(station, symbol) \
+    const int64_t event_ = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; \
+    if (event_ >= (int64_t)n * ns) \
+        return; \
+    const int station = (int)(event_ % n), symbol = (int)(event_ / n);
 
 // the phasor of a 64-bit fraction of a turn: the top 32 bits, as a signed fraction, are 1.5e-9 rad each
 static __device__ __forceinline__ cuFloatComplex phasor(uint64_t turn)
@@ -79,9 +106,7 @@ static __global__ void k_channel(int n, double df, const int64_t *first, const c
 
 static __global__ void k_turn(int n, int ns, uint64_t s0, const uint64_t *turn, cuFloatComplex *x)
 {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
-    if (j >= n)
-        return;
+    EVENT(j, s)
     const cuFloatComplex p = phasor(turn[j] * (s0 + s));
     for (int k = 0; k < K; k++) {
         cuFloatComplex *v = &x[((int64_t)k * ns + s) * n + j];
@@ -110,9 +135,7 @@ static __global__ void k_receive(int n, int ns, uint64_t s0, uint64_t seed, cons
                                  const int *wanted, const cuFloatComplex *h, const cuFloatComplex *x,
                                  cuFloatComplex *y, float *power, float *err, float *ref)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
-    if (i >= n)
-        return;
+    EVENT(i, s)
     const uint64_t at = s0 + s;
     const cuFloatComplex back = phasor(0 - turn[i] * at);
     const int w = wanted[i];
@@ -149,6 +172,114 @@ static __global__ void k_receive(int n, int ns, uint64_t s0, uint64_t seed, cons
     ref[(int64_t)s * n + i] = r;
 }
 
+// ---- radios
+static __global__ void k_radio_tx(int n, int ns, uint64_t s0, uint64_t seed, const RadioTx *rt, cuFloatComplex *x)
+{
+    EVENT(j, s)
+    float in[2 * K], out[2 * K];
+    const int64_t step = (int64_t)ns * n, at = (int64_t)s * n + j;
+    for (int k = 0; k < K; k++) {
+        in[2 * k] = x[k * step + at].x;
+        in[2 * k + 1] = x[k * step + at].y;
+    }
+    tx_symbol(rt + j, in, out, rng_key(seed, j, 0, s0 + s));
+    for (int k = 0; k < K; k++)
+        x[k * step + at] = make_cuFloatComplex(out[2 * k], out[2 * k + 1]);
+}
+
+// Carrier errors.  A sender's error is a phase ramp over the event, exp(j 2 pi e u), u = -1/2 .. 1/2, e in
+// line spacings, and it has to come after the path and the receiver's filter: put on before them it makes
+// a step where the event wraps round, which they would smear over it (a radio's guard interval keeps the step
+// out of the transform window).  One ramp a pair would cost a transform a pair; but the ramp is the short
+// series sum_m (j 2 pi e)^m / m! u^m, whose first factor belongs to the sender and whose second to the
+// sample: one matrix product a term, put together at the listener.
+static __global__ void k_radio_term(int n, int ns, uint64_t s0, int m, const double *lo, cuFloatComplex *x)
+{
+    EVENT(j, s)
+    cuFloatComplex f;
+    if (m == 0) {                                       // the phase in the middle of the event
+        const double t = lo[2 * j + 1] * (double)(s0 + s) + 0.5 * lo[2 * j];
+        float sn, cs;
+        sincospif(2.0f * (float)(t - floor(t)), &sn, &cs);
+        f = make_cuFloatComplex(cs, sn);
+    }
+    else                                                // from the term before
+        f = make_cuFloatComplex(0.0f, (float)(6.283185307179586 * lo[2 * j] / m));
+    for (int k = 0; k < K; k++) {
+        cuFloatComplex *v = &x[((int64_t)k * ns + s) * n + j];
+        *v = mul(*v, f);
+    }
+}
+
+static __global__ void k_radio_gather(int n, int ns, int m, const Pair *own, const cuFloatComplex *y, float *acc, float *power)
+{
+    EVENT(i, s)
+    float re[K], im[K], p = 0.0f;
+    const int64_t step = (int64_t)ns * n, at = (int64_t)s * n + i;
+    for (int k = 0; k < K; k++) {
+        const cuFloatComplex v = y[k * step + at], w = mul(v, make_cuFloatComplex(own[i].c_re[k], own[i].c_im[k]));
+        p += v.x * v.x + v.y * v.y;
+        re[k] = w.x;
+        im[k] = w.y;
+    }
+    if (m == 0)
+        power[at] = p;
+    fft64(re, im, +1);
+    float *a = acc + ((int64_t)i * ns + s) * 2 * K;
+    for (int q = 0; q < K; q++) {
+        const float u = (q - K / 2) * (1.0f / K);
+        float f = 1.0f;
+        for (int t = 0; t < m; t++)
+            f *= u;
+        a[2 * q] = (m ? a[2 * q] : 0.0f) + f * re[q];
+        a[2 * q + 1] = (m ? a[2 * q + 1] : 0.0f) + f * im[q];
+    }
+}
+
+static __global__ void k_radio_front(int n, int ns, uint64_t s0, uint64_t seed, const RadioRx *rr, const Pair *own,
+                                     float *pre, float *stats)
+{
+    EVENT(i, s)
+    float re[K], im[K], in[2 * K], out[2 * K];
+    const int64_t ev = (int64_t)i * ns + s;
+    for (int q = 0; q < K; q++) {
+        re[q] = pre[(ev * K + q) * 2];
+        im[q] = pre[(ev * K + q) * 2 + 1];
+    }
+    fft64(re, im, -1);
+    Pair own_lo;                                        // the filter is in already
+    own_lo.on = own[i].on;
+    own_lo.eps = own[i].eps;
+    own_lo.dphi = own[i].dphi;
+    for (int k = 0; k < K; k++) {
+        in[2 * k] = re[k] * (1.0f / K);
+        in[2 * k + 1] = im[k] * (1.0f / K);
+        own_lo.c_re[k] = 1.0f;
+        own_lo.c_im[k] = 0.0f;
+    }
+    rx_front(rr + i, &own_lo, 1, in, 0, out, stats + ev * 2 * NSB, rng_key(seed, i, 1, s0 + s), s0 + s);
+    for (int m = 0; m < 2 * K; m++)
+        pre[ev * 2 * K + m] = out[m];
+}
+
+static __global__ void k_radio_agc(int n, int ns, const AgcCfg *agc, const RadioRx *rr, AgcState *state,
+                                   const float *stats, float *gains)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        agc_scan(agc[i], rr[i], state[i], stats + (int64_t)i * ns * 2 * NSB, gains + (int64_t)i * ns * NSB, ns);
+}
+
+static __global__ void k_radio_back(int n, int ns, const RadioRx *rr, const float *pre, const float *gains, cuFloatComplex *y)
+{
+    EVENT(i, s)
+    float out[2 * K];
+    const int64_t step = (int64_t)ns * n, at = (int64_t)s * n + i, ev = (int64_t)i * ns + s;
+    rx_back(rr + i, pre + ev * 2 * K, gains + ev * NSB, out);
+    for (int k = 0; k < K; k++)
+        y[k * step + at] = make_cuFloatComplex(out[2 * k], out[2 * k + 1]);
+}
+
 // ---------------------------------------------------------------------------------------------- interface
 extern "C" {
 
@@ -158,11 +289,17 @@ void ws_close(Arena *a)
 {
     if (!a)
         return;
-    void *all[] = {a->h, a->x, a->y, a->sigma, a->power, a->err, a->ref, a->turn, a->wanted};
+    void *all[] = {a->h, a->x, a->y, a->sigma, a->power, a->err, a->ref, a->turn, a->wanted, a->rt, a->rr, a->own,
+                   a->agc, a->state, a->lo, a->pre, a->stats, a->gains};
     for (void *p : all)
         cudaFree(p);
     if (a->blas)
         cublasDestroy(a->blas);
+    cudaFreeHost(a->host_stats);
+    cudaFreeHost(a->host_gains);
+    delete[] a->host_cfg;
+    delete[] a->host_rr;
+    delete[] a->host_state;
     delete a;
 }
 
@@ -189,8 +326,8 @@ static int alloc(Arena *a)
 Arena *ws_open(int n, int max_symbols)
 {
     message[0] = 0;
-    if (n < 1 || max_symbols < 1 || max_symbols > 65535) {         // a kernel grid's y extent
-        snprintf(message, sizeof message, "needs 1 or more stations and 1 to 65535 symbols a window");
+    if (n < 1 || max_symbols < 1 || (int64_t)n * max_symbols > (1 << 30)) {
+        snprintf(message, sizeof message, "needs 1 or more stations and symbols, and at most 2^30 of both together");
         return nullptr;
     }
     Arena *a = new Arena();
@@ -229,6 +366,19 @@ int ws_channel(Arena *a, double df, const int64_t *first, const double *gain, co
     return f ? -1 : 0;
 }
 
+static int product(Arena *a, int ns)
+{
+    const cuFloatComplex one = make_cuFloatComplex(1, 0), zero = make_cuFloatComplex(0, 0);
+    const cublasStatus_t st = cublasCgemmStridedBatched(a->blas, CUBLAS_OP_N, CUBLAS_OP_N, a->n, ns, a->n, &one,
+                                                        a->h, a->n, (long long)a->n * a->n, a->x, a->n, (long long)a->n * ns,
+                                                        &zero, a->y, a->n, (long long)a->n * ns, K);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        snprintf(message, sizeof message, "cgemm: %s", cublasGetStatusString(st));
+        return -1;
+    }
+    return 0;
+}
+
 // One window of ns symbols, the first of them number s0.  x may be null: the lines of the last window
 // again, already on the device, turns included (for timing).  y may be null: only the sums come back.
 // seconds[3]: to the device, computing, back.
@@ -242,7 +392,7 @@ int ws_run(Arena *a, int ns, uint64_t s0, const float *x, const uint64_t *turn, 
     typedef std::chrono::steady_clock clk;
     const size_t n = a->n, cells = (size_t)K * ns * n;
     const int B = 256;
-    const dim3 grid((a->n + B - 1) / B, ns);
+    const unsigned grid = (unsigned)((n * ns + B - 1) / B);
     auto t0 = clk::now();
     if (x)
         TRY(cudaMemcpy(a->x, x, cells * sizeof *a->x, cudaMemcpyHostToDevice));
@@ -253,14 +403,8 @@ int ws_run(Arena *a, int ns, uint64_t s0, const float *x, const uint64_t *turn, 
     auto t1 = clk::now();
     if (x)
         k_turn<<<grid, B>>>(a->n, ns, s0, a->turn, a->x);
-    const cuFloatComplex one = make_cuFloatComplex(1, 0), zero = make_cuFloatComplex(0, 0);
-    const cublasStatus_t st = cublasCgemmStridedBatched(a->blas, CUBLAS_OP_N, CUBLAS_OP_N, a->n, ns, a->n, &one,
-                                                        a->h, a->n, (long long)n * n, a->x, a->n, (long long)n * ns,
-                                                        &zero, a->y, a->n, (long long)n * ns, K);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        snprintf(message, sizeof message, "cgemm: %s", cublasGetStatusString(st));
+    if (product(a, ns))
         return -1;
-    }
     k_receive<<<grid, B>>>(a->n, ns, s0, seed, a->turn, a->sigma, a->wanted, a->h, a->x, a->y, a->power, a->err, a->ref);
     TRY(cudaDeviceSynchronize());
     auto t2 = clk::now();
@@ -269,6 +413,114 @@ int ws_run(Arena *a, int ns, uint64_t s0, const float *x, const uint64_t *turn, 
     TRY(cudaMemcpy(power, a->power, ns * n * sizeof *power, cudaMemcpyDeviceToHost));
     TRY(cudaMemcpy(err, a->err, ns * n * sizeof *err, cudaMemcpyDeviceToHost));
     TRY(cudaMemcpy(ref, a->ref, ns * n * sizeof *ref, cudaMemcpyDeviceToHost));
+    auto t3 = clk::now();
+    seconds[0] = std::chrono::duration<double>(t1 - t0).count();
+    seconds[1] = std::chrono::duration<double>(t2 - t1).count();
+    seconds[2] = std::chrono::duration<double>(t3 - t2).count();
+    return 0;
+}
+
+// A chip at every station, in one control state each; the gain controls start over at maximum gain.
+int ws_radios(Arena *a, const void *tx, const void *rx, const void *own, const void *agc, const double *lo,
+              const int *sizes)
+{
+    const size_t n = a->n, ev = n * a->smax;
+    if (sizes[0] != sizeof(RadioTx) || sizes[1] != sizeof(RadioRx) || sizes[2] != sizeof(Pair) || sizes[3] != sizeof(AgcCfg)) {
+        snprintf(message, sizeof message, "the caller's records are not laid out as this library's");
+        return -1;
+    }
+    if (!a->gains) {
+        TRY(cudaMalloc(&a->rt, n * sizeof *a->rt));
+        TRY(cudaMalloc(&a->rr, n * sizeof *a->rr));
+        TRY(cudaMalloc(&a->own, n * sizeof *a->own));
+        TRY(cudaMalloc(&a->agc, n * sizeof *a->agc));
+        TRY(cudaMalloc(&a->state, n * sizeof *a->state));
+        TRY(cudaMalloc(&a->lo, 2 * n * sizeof *a->lo));
+        TRY(cudaMalloc(&a->pre, ev * 2 * K * sizeof *a->pre));
+        TRY(cudaMalloc(&a->stats, ev * 2 * NSB * sizeof *a->stats));
+        // the gain control is one long sequence a radio: a few of them are quicker on the host
+        a->host_agc = n < 64;
+        if (a->host_agc) {
+            TRY(cudaMallocHost(&a->host_stats, ev * 2 * NSB * sizeof *a->host_stats));
+            TRY(cudaMallocHost(&a->host_gains, ev * NSB * sizeof *a->host_gains));
+            a->host_cfg = new AgcCfg[n];
+            a->host_rr = new RadioRx[n];
+            a->host_state = new AgcState[n];
+        }
+        TRY(cudaMalloc(&a->gains, ev * NSB * sizeof *a->gains));
+    }
+    TRY(cudaMemcpy(a->rt, tx, n * sizeof *a->rt, cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(a->rr, rx, n * sizeof *a->rr, cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(a->own, own, n * sizeof *a->own, cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(a->agc, agc, n * sizeof *a->agc, cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(a->lo, lo, 2 * n * sizeof *a->lo, cudaMemcpyHostToDevice));
+    double most = 0.0, left = 1.0;                      // terms until what is left out is under -120 dB
+    for (size_t j = 0; j < n; j++)
+        if (static_cast<const RadioTx *>(tx)[j].on)
+            most = fmax(most, fabs(lo[2 * j]) * 3.141592653589793);
+    for (a->terms = 0; left > 1e-6; )
+        left *= most / ++a->terms;
+    std::vector<AgcState> st(n);
+    for (size_t i = 0; i < n; i++) {
+        const AgcCfg &c = static_cast<const AgcCfg *>(agc)[i];
+        st[i] = {c.mode ? c.gmax_db : c.manual_db, 0, 0, 0};
+    }
+    TRY(cudaMemcpy(a->state, st.data(), n * sizeof *a->state, cudaMemcpyHostToDevice));
+    if (a->host_agc) {
+        memcpy(a->host_cfg, agc, n * sizeof *a->host_cfg);
+        memcpy(a->host_rr, rx, n * sizeof *a->host_rr);
+        memcpy(a->host_state, st.data(), n * sizeof *a->host_state);
+    }
+    return 0;
+}
+
+// One window with the radios in: bins are data-port lines (full scale 2^15), x's shape; sent (or null) gets
+// the lines at the TX pins
+// (each on its sender's own carrier), codes (or null) the data-port lines received (full scale 2^11), gains
+// [listener][symbol][NSB] the gain in dB of each quarter of an event, power the watts at each RX pin.
+int ws_run_radios(Arena *a, int ns, uint64_t s0, uint64_t seed, const float *bins, float *sent, float *codes,
+                  float *gains, float *power, double *seconds)
+{
+    if (!a->have_h || !a->gains || ns < 1 || ns > a->smax) {
+        snprintf(message, sizeof message, !a->have_h ? "no channel yet" : !a->gains ? "no radios yet"
+                 : "window longer than the arena was opened for");
+        return -1;
+    }
+    typedef std::chrono::steady_clock clk;
+    const size_t n = a->n, cells = (size_t)K * ns * n;
+    const int B = 128;
+    const unsigned grid = (unsigned)((n * ns + B - 1) / B);
+    auto t0 = clk::now();
+    TRY(cudaMemcpy(a->x, bins, cells * sizeof *a->x, cudaMemcpyHostToDevice));
+    TRY(cudaDeviceSynchronize());
+    auto t1 = clk::now();
+    k_radio_tx<<<grid, B>>>(a->n, ns, s0, seed, a->rt, a->x);
+    if (sent)
+        TRY(cudaMemcpy(sent, a->x, cells * sizeof *a->x, cudaMemcpyDeviceToHost));
+    for (int m = 0; m < a->terms; m++) {
+        k_radio_term<<<grid, B>>>(a->n, ns, s0, m, a->lo, a->x);
+        if (product(a, ns))
+            return -1;
+        k_radio_gather<<<grid, B>>>(a->n, ns, m, a->own, a->y, a->pre, a->power);
+    }
+    k_radio_front<<<grid, B>>>(a->n, ns, s0, seed, a->rr, a->own, a->pre, a->stats);
+    if (a->host_agc) {
+        const size_t one_radio = (size_t)ns * NSB;
+        TRY(cudaMemcpy(a->host_stats, a->stats, n * one_radio * 2 * sizeof(float), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < n; i++)
+            agc_scan(a->host_cfg[i], a->host_rr[i], a->host_state[i], a->host_stats + i * one_radio * 2,
+                     a->host_gains + i * one_radio, ns);
+        TRY(cudaMemcpy(a->gains, a->host_gains, n * one_radio * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    else
+        k_radio_agc<<<(a->n + B - 1) / B, B>>>(a->n, ns, a->agc, a->rr, a->state, a->stats, a->gains);
+    k_radio_back<<<grid, B>>>(a->n, ns, a->rr, a->pre, a->gains, a->y);
+    TRY(cudaDeviceSynchronize());
+    auto t2 = clk::now();
+    if (codes)
+        TRY(cudaMemcpy(codes, a->y, cells * sizeof *a->y, cudaMemcpyDeviceToHost));
+    TRY(cudaMemcpy(gains, a->gains, n * ns * NSB * sizeof *gains, cudaMemcpyDeviceToHost));
+    TRY(cudaMemcpy(power, a->power, n * ns * sizeof *power, cudaMemcpyDeviceToHost));
     auto t3 = clk::now();
     seconds[0] = std::chrono::duration<double>(t1 - t0).count();
     seconds[1] = std::chrono::duration<double>(t2 - t1).count();

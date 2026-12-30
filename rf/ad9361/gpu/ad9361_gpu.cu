@@ -27,8 +27,6 @@
 #define CK(e) do { cudaError_t _e = (e); if (_e != cudaSuccess) { \
     fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
 
-struct AgcState { float gain; int fast; int settle; int lost; };          // fast: 0 search, 1 settle, 2 locked
-
 __global__ void k_tx(const RadioTx *rt, const float *bins, float *lines, int M, int B, uint64_t seed, uint64_t b0) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (long)M * B) return;
@@ -52,74 +50,6 @@ __global__ void k_rx2(const RadioRx *rr, const float *pre, const float *gains, f
     if (idx >= (long)M * B) return;
     int i = (int)(idx / B);
     rx_back(rr + i, pre + idx * 2 * NK, gains + idx * NSB, out + idx * 2 * NK);
-}
-
-static float legal_gain(const AgcCfg &c, float g) {
-    float k = floorf((c.gmax_db - g) + 0.5f), kmax = floorf(c.gmax_db - c.gmin_db);
-    k = fminf(fmaxf(k, 0.0f), kmax);
-    return c.gmax_db - k;
-}
-
-// The AGC of one radio over a window: the gain used in each sub-block, from the statistics of the signal
-// before the gain (mean power in W, largest |I| or |Q| in sqrt(W)).  The same state machine as the VHDL;
-// the comparisons are made on power ratios, so a sub-block that changes nothing costs no log or pow.
-static void agc_scan(const AgcCfg &c, const RadioRx &r, AgcState &st, const float *stats, float *gains, int B) {
-    const long n = (long)B * NSB;
-    if (c.mode == 0 || !r.on) {
-        if (c.mode == 0)
-            st.gain = legal_gain(c, c.manual_db);
-        for (long sb = 0; sb < n; sb++) gains[sb] = st.gain;
-        return;
-    }
-    const float detect = powf(10.0f, 0.1f * c.detect), strong = powf(10.0f, 0.1f * (c.target + c.stronger));
-    const float lost = powf(10.0f, 0.1f * (c.target - c.lost)), rail = 2046.5f / 2048.0f;
-    float gain = st.gain - 1.0f, g2 = 0.0f, g1 = 0.0f;                   // forces the first evaluation
-    for (long sb = 0; sb < n; sb++) {
-        if (st.gain != gain) {
-            gain = st.gain;
-            g2 = powf(10.0f, 0.1f * gain) / r.fs0_w;                     // power gain to ADC full scale
-            g1 = sqrtf(g2);
-        }
-        gains[sb] = gain;
-        const float pw = stats[2 * sb] * g2;                             // ADC power against a full-scale tone
-        const bool clip = stats[2 * sb + 1] * g1 >= rail;
-        auto adjust = [&]() {
-            if (clip) {
-                st.gain = legal_gain(c, st.gain - c.clip_step);
-                return false;
-            }
-            float p = 10.0f * log10f(fmaxf(pw, 1e-12f));
-            st.gain = legal_gain(c, st.gain - (p - c.target));
-            return fabsf(p - c.target) < 1.0f;
-        };
-        if (st.fast == 0) {
-            if (pw > detect || clip) {
-                st.fast = 1;
-                st.settle = 0;
-                if (adjust()) { st.fast = 2; st.lost = 0; }
-            }
-        }
-        else if (st.fast == 1) {
-            st.settle++;
-            bool done = adjust();
-            if (done || st.settle >= c.settle_iterations) { st.fast = 2; st.lost = 0; }
-        }
-        else if (clip || pw > strong) {
-            st.fast = 1;
-            st.settle = 0;
-            st.lost = 0;
-            if (adjust()) st.fast = 2;
-        }
-        else if (pw < lost) {
-            if (++st.lost >= c.lost_blocks) {
-                st.fast = 0;
-                st.lost = 0;
-                st.gain = c.gmax_db;
-            }
-        }
-        else
-            st.lost = 0;
-    }
 }
 
 static double now_s() {

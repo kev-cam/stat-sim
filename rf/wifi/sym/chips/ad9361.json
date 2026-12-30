@@ -1,0 +1,353 @@
+{
+ "name": "AD9361",
+ "about": "Written by chip.py export from ad9361/ad9361.py. status: ds data sheet text, rec from recollection and not checked, ez a manufacturer's forum reply, model this model's own assumption.",
+ "band_hz": [
+  800000000.0,
+  2400000000.0,
+  5500000000.0
+ ],
+ "bands": {
+  "rx_gain_max": {
+   "value": [
+    74.5,
+    73.0,
+    65.5
+   ],
+   "unit": "dB",
+   "status": "ds",
+   "what": "maximum RX gain (given at 800 MHz; 2300 MHz RX1A/RX2A; 5500 MHz RX1A/RX2A)"
+  },
+  "rx_nf": {
+   "value": [
+    2.0,
+    3.0,
+    3.8
+   ],
+   "unit": "dB",
+   "status": "ds",
+   "what": "noise figure at maximum RX gain"
+  },
+  "rx_iip3": {
+   "value": [
+    -18.0,
+    -14.0,
+    -17.0
+   ],
+   "unit": "dBm",
+   "status": "ds",
+   "what": "third-order input intercept at maximum RX gain"
+  },
+  "rx_evm": {
+   "value": [
+    -42.0,
+    -42.0,
+    -37.0
+   ],
+   "unit": "dB",
+   "status": "ds",
+   "what": "RX modulation accuracy (19.2 MHz reference at 800 MHz, 40 MHz at 2.4 and 5.5 GHz)"
+  },
+  "rx_lo_leak": {
+   "value": [
+    -122.0,
+    -110.0,
+    -95.0
+   ],
+   "unit": "dBm",
+   "status": "ds",
+   "what": "LO leakage at the RX front-end input"
+  },
+  "tx_pmax": {
+   "value": [
+    8.0,
+    7.5,
+    6.5
+   ],
+   "unit": "dBm",
+   "status": "ds",
+   "what": "maximum output power, 1 MHz tone (7 MHz at 5.5 GHz) into 50 ohm"
+  },
+  "tx_oip3": {
+   "value": [
+    23.0,
+    19.0,
+    17.0
+   ],
+   "unit": "dBm",
+   "status": "ds",
+   "what": "third-order output intercept, 0 dB attenuation"
+  },
+  "tx_evm": {
+   "value": [
+    -40.0,
+    -40.0,
+    -36.0
+   ],
+   "unit": "dB",
+   "status": "ds",
+   "what": "TX modulation accuracy; -40 dB at 800 MHz and 2.4 GHz were read, -36 dB at 5.5 GHz is 'rec'"
+  },
+  "tx_noise": {
+   "value": [
+    -157.0,
+    -156.0,
+    -151.5
+   ],
+   "unit": "dBm/Hz",
+   "status": "ds",
+   "what": "TX noise floor at 90 MHz offset"
+  },
+  "tx_leak_0db": {
+   "value": [
+    -50.0,
+    -50.0,
+    -50.0
+   ],
+   "unit": "dBc",
+   "status": "ds",
+   "what": "carrier leakage at 0 dB attenuation"
+  },
+  "tx_leak_40db": {
+   "value": [
+    -32.0,
+    -32.0,
+    -30.0
+   ],
+   "unit": "dBc",
+   "status": "ds",
+   "what": "carrier leakage at 40 dB attenuation; -32 dBc was read, -30 dBc at 5.5 GHz is 'rec'"
+  },
+  "lo_pn_rms": {
+   "value": [
+    0.13,
+    0.37,
+    0.59
+   ],
+   "unit": "deg",
+   "status": "rec",
+   "what": "integrated LO phase noise; the data sheet has it as plots only, these three numbers are 'rec'"
+  }
+ },
+ "scalars": {
+  "rx_lo_min": {
+   "value": 70000000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "RX band"
+  },
+  "rx_lo_max": {
+   "value": 6000000000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "RX band"
+  },
+  "tx_lo_min": {
+   "value": 47000000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "TX band"
+  },
+  "tx_lo_max": {
+   "value": 6000000000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "TX band"
+  },
+  "rx_gain_min": {
+   "value": 0.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "minimum RX gain"
+  },
+  "rx_gain_step": {
+   "value": 1.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "RX gain step"
+  },
+  "tx_atten_max": {
+   "value": 89.75,
+   "unit": "dB",
+   "status": "ds",
+   "what": "TX power control range (90 dB) in 0.25 dB steps"
+  },
+  "tx_atten_step": {
+   "value": 0.25,
+   "unit": "dB",
+   "status": "ds",
+   "what": "TX power control resolution"
+  },
+  "rx_quad_gain_err": {
+   "value": 0.2,
+   "unit": "%",
+   "status": "ds",
+   "what": "RX quadrature gain error"
+  },
+  "rx_quad_phase_err": {
+   "value": 0.2,
+   "unit": "deg",
+   "status": "ds",
+   "what": "RX quadrature phase error"
+  },
+  "rssi_range": {
+   "value": 100.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "RSSI range"
+  },
+  "rssi_accuracy": {
+   "value": 2.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "RSSI accuracy (+/-)"
+  },
+  "lo_step": {
+   "value": 2.4,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "maximum LO step size"
+  },
+  "bw_min": {
+   "value": 200000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "tunable channel bandwidth, lower end (given as '<200 kHz')"
+  },
+  "bw_max": {
+   "value": 56000000.0,
+   "unit": "Hz",
+   "status": "ds",
+   "what": "tunable channel bandwidth, upper end"
+  },
+  "adc_bits": {
+   "value": 12,
+   "unit": "bit",
+   "status": "ds",
+   "what": "ADC and DAC word length at the data port"
+  },
+  "rate_max": {
+   "value": 61440000.0,
+   "unit": "Hz",
+   "status": "rec",
+   "what": "maximum data-port sample rate"
+  },
+  "rate_min": {
+   "value": 520833.3333333333,
+   "unit": "Hz",
+   "status": "rec",
+   "what": "minimum data-port sample rate (25 MSPS ADC, decimation 12 x 4)"
+  },
+  "rx_isolation": {
+   "value": 65.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "RX1 to RX2 isolation (RX1A to RX2A; read from a Rev. F copy)"
+  },
+  "tx_isolation": {
+   "value": 50.0,
+   "unit": "dB",
+   "status": "ds",
+   "what": "TX1 to TX2 isolation"
+  },
+  "adc_fs_at_0db": {
+   "value": 5.9,
+   "unit": "dBm",
+   "status": "ez",
+   "what": "CW power at the 50 ohm input that reaches ADC full scale at 0 dB gain: 0.625 V peak"
+  }
+ },
+ "model": {
+  "rx_bblpf_corner": {
+   "value": 1.4,
+   "status": "model"
+  },
+  "rx_tia_corner": {
+   "value": 2.5,
+   "status": "model"
+  },
+  "tx_bblpf_corner": {
+   "value": 1.6,
+   "status": "model"
+  },
+  "tx_secondary_corner": {
+   "value": 5.0,
+   "status": "model"
+  },
+  "fir_taps": {
+   "value": 33,
+   "status": "model"
+  },
+  "rx_iip3_ceiling": {
+   "value": 20.0,
+   "status": "model"
+  },
+  "tx_atten_before_output_stage": {
+   "value": true,
+   "status": "model"
+  },
+  "pn_corner": {
+   "value": 100000.0,
+   "status": "model"
+  },
+  "agc_period": {
+   "value": 0.001,
+   "status": "model"
+  },
+  "agc_inner_high": {
+   "value": -10.0,
+   "status": "model"
+  },
+  "agc_inner_low": {
+   "value": -12.0,
+   "status": "model"
+  },
+  "agc_outer_high": {
+   "value": -5.0,
+   "status": "model"
+  },
+  "agc_outer_low": {
+   "value": -18.0,
+   "status": "model"
+  },
+  "agc_step_inner": {
+   "value": 1.0,
+   "status": "model"
+  },
+  "agc_step_outer": {
+   "value": 4.0,
+   "status": "model"
+  },
+  "fast_block": {
+   "value": 16,
+   "status": "model"
+  },
+  "fast_detect": {
+   "value": -18.0,
+   "status": "model"
+  },
+  "fast_target": {
+   "value": -12.0,
+   "status": "model"
+  },
+  "fast_clip_step": {
+   "value": 12.0,
+   "status": "model"
+  },
+  "fast_settle_iterations": {
+   "value": 4,
+   "status": "model"
+  },
+  "fast_stronger": {
+   "value": 9.0,
+   "status": "model"
+  },
+  "fast_lost": {
+   "value": 15.0,
+   "status": "model"
+  },
+  "fast_lost_blocks": {
+   "value": 8,
+   "status": "model"
+  }
+ }
+}

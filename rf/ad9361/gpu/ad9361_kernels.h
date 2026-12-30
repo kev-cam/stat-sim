@@ -57,7 +57,7 @@ struct Pair {                 // receiver i from transmitter j (index i * M + j)
     float c_re[NK], c_im[NK]; // antennas, free space and the receiver's baseband filter, per line of j's grid
 };
 
-struct AgcCfg {               // host side
+struct AgcCfg {
     int mode;                 // 0 manual, 1 fast attack
     float manual_db, gmax_db, gmin_db;
     float detect, target, clip_step, stronger, lost;
@@ -239,5 +239,75 @@ HD static inline void rx_back(const RadioRx *r, const float *pre, const float *g
     for (int k = 0; k < NK; k++) {
         out[2 * k] = re[k] * (1.0f / NK);
         out[2 * k + 1] = im[k] * (1.0f / NK);
+    }
+}
+
+struct AgcState { float gain; int fast; int settle; int lost; };          // fast: 0 search, 1 settle, 2 locked
+
+HD static inline float legal_gain(const AgcCfg &c, float g) {
+    float k = floorf((c.gmax_db - g) + 0.5f), kmax = floorf(c.gmax_db - c.gmin_db);
+    k = fminf(fmaxf(k, 0.0f), kmax);
+    return c.gmax_db - k;
+}
+
+// The AGC of one radio over a window: the gain used in each sub-block, from the statistics of the signal
+// before the gain (mean power in W, largest |I| or |Q| in sqrt(W)).  The same state machine as the VHDL;
+// the comparisons are made on power ratios, so a sub-block that changes nothing costs no log or pow.
+HD static inline void agc_scan(const AgcCfg &c, const RadioRx &r, AgcState &st, const float *stats, float *gains, int B) {
+    const long n = (long)B * NSB;
+    if (c.mode == 0 || !r.on) {
+        if (c.mode == 0)
+            st.gain = legal_gain(c, c.manual_db);
+        for (long sb = 0; sb < n; sb++) gains[sb] = st.gain;
+        return;
+    }
+    const float detect = powf(10.0f, 0.1f * c.detect), strong = powf(10.0f, 0.1f * (c.target + c.stronger));
+    const float lost = powf(10.0f, 0.1f * (c.target - c.lost)), rail = 2046.5f / 2048.0f;
+    float gain = st.gain - 1.0f, g2 = 0.0f, g1 = 0.0f;                   // forces the first evaluation
+    for (long sb = 0; sb < n; sb++) {
+        if (st.gain != gain) {
+            gain = st.gain;
+            g2 = powf(10.0f, 0.1f * gain) / r.fs0_w;                     // power gain to ADC full scale
+            g1 = sqrtf(g2);
+        }
+        gains[sb] = gain;
+        const float pw = stats[2 * sb] * g2;                             // ADC power against a full-scale tone
+        const bool clip = stats[2 * sb + 1] * g1 >= rail;
+        auto adjust = [&]() {
+            if (clip) {
+                st.gain = legal_gain(c, st.gain - c.clip_step);
+                return false;
+            }
+            float p = 10.0f * log10f(fmaxf(pw, 1e-12f));
+            st.gain = legal_gain(c, st.gain - (p - c.target));
+            return fabsf(p - c.target) < 1.0f;
+        };
+        if (st.fast == 0) {
+            if (pw > detect || clip) {
+                st.fast = 1;
+                st.settle = 0;
+                if (adjust()) { st.fast = 2; st.lost = 0; }
+            }
+        }
+        else if (st.fast == 1) {
+            st.settle++;
+            bool done = adjust();
+            if (done || st.settle >= c.settle_iterations) { st.fast = 2; st.lost = 0; }
+        }
+        else if (clip || pw > strong) {
+            st.fast = 1;
+            st.settle = 0;
+            st.lost = 0;
+            if (adjust()) st.fast = 2;
+        }
+        else if (pw < lost) {
+            if (++st.lost >= c.lost_blocks) {
+                st.fast = 0;
+                st.lost = 0;
+                st.gain = c.gmax_db;
+            }
+        }
+        else
+            st.lost = 0;
     }
 }

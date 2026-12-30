@@ -4,7 +4,7 @@
 CUDA ?= /opt/cuda-12.9
 HOSTCXX ?= g++-14
 
-libwifi_sym.so: wifi_sym.cu
+libwifi_sym.so: wifi_sym.cu ../../ad9361/gpu/ad9361_kernels.h
 	$(CUDA)/bin/nvcc -ccbin $(HOSTCXX) -O3 -gencode arch=compute_60,code=[sm_60,compute_60] -shared -Xcompiler -fPIC \
 	    -o $@ wifi_sym.cu -L$(CUDA)/lib -lcublas -Xlinker -rpath -Xlinker $(CUDA)/lib
 
