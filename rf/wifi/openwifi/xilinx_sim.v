@@ -239,3 +239,84 @@ module viterbi_v7_0 (
             end
         end
 endmodule
+
+// A register at the source, then DEST_SYNC_FF of them at the destination.
+module xpm_cdc_array_single #(parameter DEST_SYNC_FF = 4, INIT_SYNC_FF = 0, SIM_ASSERT_CHK = 0, SRC_INPUT_REG = 1, WIDTH = 2)
+    (input src_clk, input [WIDTH-1:0] src_in, input dest_clk, output [WIDTH-1:0] dest_out);
+    reg [WIDTH-1:0] src;
+    reg [WIDTH-1:0] sync [0:DEST_SYNC_FF-1];
+    integer k;
+    initial begin
+        src = 0;
+        for (k = 0; k < DEST_SYNC_FF; k = k + 1) sync[k] = 0;
+    end
+    assign dest_out = sync[DEST_SYNC_FF-1];
+    always @(posedge src_clk) src <= src_in;
+    always @(posedge dest_clk) begin
+        sync[0] <= SRC_INPUT_REG ? src : src_in;
+        for (k = 1; k < DEST_SYNC_FF; k = k + 1) sync[k] <= sync[k-1];
+    end
+endmodule
+
+// Only as gpio_status_rf_to_bb.v uses it: written and read at every clock, read faster than written, so it is a delay.
+module xpm_fifo_async #(
+    parameter DOUT_RESET_VALUE = "0", ECC_MODE = "no_ecc", FIFO_MEMORY_TYPE = "auto", READ_MODE = "std", USE_ADV_FEATURES = "0000",
+    parameter CDC_SYNC_STAGES = 2, RELATED_CLOCKS = 0, FIFO_READ_LATENCY = 1, FIFO_WRITE_DEPTH = 16, FULL_RESET_VALUE = 0, PROG_EMPTY_THRESH = 10,
+    parameter PROG_FULL_THRESH = 10, RD_DATA_COUNT_WIDTH = 1, READ_DATA_WIDTH = 8, WAKEUP_TIME = 0, WRITE_DATA_WIDTH = 8, WR_DATA_COUNT_WIDTH = 1
+) (
+    input sleep, input rst, input wr_clk, input wr_en, input [WRITE_DATA_WIDTH-1:0] din, output full, output prog_full,
+    output [WR_DATA_COUNT_WIDTH-1:0] wr_data_count, output overflow, output wr_rst_busy, output almost_full, output wr_ack,
+    input rd_clk, input rd_en, output reg [READ_DATA_WIDTH-1:0] dout, output empty, output prog_empty,
+    output [RD_DATA_COUNT_WIDTH-1:0] rd_data_count, output underflow, output rd_rst_busy, output almost_empty, output data_valid,
+    input injectsbiterr, input injectdbiterr, output sbiterr, output dbiterr
+);
+    reg [WRITE_DATA_WIDTH-1:0] wrote;
+    reg [READ_DATA_WIDTH-1:0] sync [0:CDC_SYNC_STAGES-1];
+    integer k;
+    assign {full, prog_full, wr_data_count, overflow, wr_rst_busy, almost_full, wr_ack, empty, prog_empty, rd_data_count, underflow, rd_rst_busy,
+            almost_empty, sbiterr, dbiterr} = 0;
+    assign data_valid = 1;
+    always @(posedge wr_clk) begin
+        wrote <= rst ? 0 : din;
+        if (!rst && (!wr_en || !rd_en)) begin
+            $display("xpm_fifo_async: only for a stream without a pause"); $finish;
+        end
+    end
+    always @(posedge rd_clk) begin
+        sync[0] <= wrote;
+        for (k = 1; k < CDC_SYNC_STAGES; k = k + 1) sync[k] <= sync[k-1];
+        dout <= sync[CDC_SYNC_STAGES-1];
+    end
+endmodule
+
+// One clock, a clock from address to data, write first at port A; port B is only read.
+module xpm_memory_tdpram #(
+    parameter ADDR_WIDTH_A = 6, ADDR_WIDTH_B = 6, AUTO_SLEEP_TIME = 0, BYTE_WRITE_WIDTH_A = 32, BYTE_WRITE_WIDTH_B = 32, CASCADE_HEIGHT = 0,
+    parameter CLOCKING_MODE = "common_clock", ECC_MODE = "no_ecc", MEMORY_INIT_FILE = "none", MEMORY_INIT_PARAM = "0", MEMORY_OPTIMIZATION = "true",
+    parameter MEMORY_PRIMITIVE = "auto", MEMORY_SIZE = 2048, MESSAGE_CONTROL = 0, READ_DATA_WIDTH_A = 32, READ_DATA_WIDTH_B = 32, READ_LATENCY_A = 2,
+    parameter READ_LATENCY_B = 2, READ_RESET_VALUE_A = "0", READ_RESET_VALUE_B = "0", RST_MODE_A = "SYNC", RST_MODE_B = "SYNC", SIM_ASSERT_CHK = 0,
+    parameter USE_EMBEDDED_CONSTRAINT = 0, USE_MEM_INIT = 1, WAKEUP_TIME = "disable_sleep", WRITE_DATA_WIDTH_A = 32, WRITE_DATA_WIDTH_B = 32,
+    parameter WRITE_MODE_A = "no_change", WRITE_MODE_B = "no_change"
+) (
+    input sleep, input clka, input rsta, input ena, input regcea, input wea, input [ADDR_WIDTH_A-1:0] addra, input [WRITE_DATA_WIDTH_A-1:0] dina,
+    input injectsbiterra, input injectdbiterra, output reg [READ_DATA_WIDTH_A-1:0] douta, output sbiterra, output dbiterra,
+    input clkb, input rstb, input enb, input regceb, input web, input [ADDR_WIDTH_B-1:0] addrb, input [WRITE_DATA_WIDTH_B-1:0] dinb,
+    input injectsbiterrb, input injectdbiterrb, output reg [READ_DATA_WIDTH_B-1:0] doutb, output sbiterrb, output dbiterrb
+);
+    localparam WORDS = MEMORY_SIZE / WRITE_DATA_WIDTH_A;
+    reg [WRITE_DATA_WIDTH_A-1:0] mem [0:WORDS-1];
+    initial if (READ_LATENCY_A != 1 || READ_LATENCY_B != 1 || READ_DATA_WIDTH_A != WRITE_DATA_WIDTH_A || READ_DATA_WIDTH_B != WRITE_DATA_WIDTH_A) begin
+        $display("xpm_memory_tdpram: only a latency of 1, and one width"); $finish;
+    end
+    assign {sbiterra, dbiterra, sbiterrb, dbiterrb} = 0;
+    always @(posedge clka) begin
+        if (ena && wea) mem[addra] <= dina;
+        if (rsta) douta <= 0;
+        else if (ena) douta <= wea ? dina : mem[addra];
+        if (rstb) doutb <= 0;
+        else if (enb) doutb <= mem[addrb];
+        if (web) begin
+            $display("xpm_memory_tdpram: port B is not written"); $finish;
+        end
+    end
+endmodule
