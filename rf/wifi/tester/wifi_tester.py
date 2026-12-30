@@ -232,6 +232,7 @@ class DeviceHost(Link):
         self.me = me
         self.seq = self.cookie = 0
         self.status = {}
+        self.last, self.twice = {}, 0    # by sender: the number of its last frame; repeats dropped
 
     def send(self, frame, rate):
         self.cookie += 1
@@ -250,6 +251,12 @@ class DeviceHost(Link):
                 return None
             if t[2] == "1":
                 f = mac.Frame(b"" if t[4] == "-" else bytes.fromhex(t[4]))
+                if f.ok and f.type != mac.CTRL:         # a repeat of what is here already goes no further, as in any station
+                    if f.flags & mac.RETRY and self.last.get(f.addr2) == f.seq:
+                        self.twice += 1
+                        self.note("%10.2f  gets again, drops %r" % (self.now, f))
+                        continue
+                    self.last[f.addr2] = f.seq
                 self.note("%10.2f  gets %r" % (self.now, f))
                 return int(t[3]), f
             self.status[int(t[3])] = t[2] == "2"
@@ -319,8 +326,8 @@ def AccessPoint(h, interval_tu, channel):
                 h.send(mac.data(f.addr2, h.me, h.me, p, nav(rate), from_ds=True, seq=h.next_seq()), rate)
 
 
-def Client(h):
-    """The software of a station: finds the network, joins, returns data."""
+def Client(h, then=None):
+    """The software of a station: finds the network, joins, returns data; or goes on with then(h, bssid)."""
     bssid, state, again = None, "scan", 0.0
     while True:
         got = h.wait(again if state in ("probe", "auth", "assoc") else h.now + 1e5)
@@ -346,6 +353,8 @@ def Client(h):
             state, again = "assoc", h.now + 60.0
         elif state == "assoc" and f.type == mac.MGMT and f.subtype == mac.ASSOC_RESP and f.fixed.get("status") == 0:
             state = "joined"
+            if then:
+                return then(h, bssid)
         elif state == "joined" and f.type == mac.DATA and f.subtype == mac.DATA_DATA:
             for p in returned(f.body):
                 h.send(mac.data(bssid, h.me, bssid, p, nav(rate), to_ds=True, seq=h.next_seq()), rate)

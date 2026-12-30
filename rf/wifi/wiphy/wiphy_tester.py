@@ -48,7 +48,7 @@ def run(bench, a, part):
     os.makedirs(d, exist_ok=True)
     bench.generate(d, dict(channel=str(a.channel), metres="%.3f" % a.metres, ppm="%.3f" % a.ppm, RUN_CLOCKS=str(int(a.limit * 40000))))
     hz = wiphy_arena.CHANNEL_HZ(a.channel)
-    cmd = bench.nvc + ["-r", "--load=%s,%s" % (os.path.join(bench.nb, "lib", "sv2vhdl", "libarena.so"), LIB), "resolved_" + wiphy_arena.TOP]
+    cmd = bench.nvc + ["-r", "--ieee-warnings=off", "--load=%s,%s" % (os.path.join(bench.nb, "lib", "sv2vhdl", "libarena.so"), LIB), "resolved_" + wiphy_arena.TOP]
     rep = wt.run_tests(d, cmd, bench.env, part, TESTER, wt.DeviceHost(d, DUT_MAC), hz, a.channel, a.beacon, a.power, a.verbose, a.metres)
     print("    (%s: %.1f ms simulated in %.0f s; %s/tester.log, device.log)" % (part, *rep.took, d))
     return rep.failed

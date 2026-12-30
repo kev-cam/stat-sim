@@ -4,7 +4,7 @@
 before the [tester](../tester/README.md) as bladeRF-wiphy did, compiled with Verilator behind stand-ins for the Xilinx
 parts: **its receiver** and **its transmitter** by themselves, **the whole**, with the protocol logic (`xpu`, `tx_intf`,
 `rx_intf`) and a stand-in for its Linux driver, and that **in the arena** with a radio, an antenna and the tester.
-Not yet: openwifi and bladeRF-wiphy on the air together.
+Together with bladeRF-wiphy it is in [`../pair`](../pair/README.md).
 
 openwifi is not part of this repository.  The receiver (github.com/open-sdr/openofdm, branch `dot11zynq`, checked at
 `2bb3ad1`, the revision openwifi-hw `fa6c896` names) is Apache-2.0; the rest of openwifi-hw is AGPL-3.0, or by a

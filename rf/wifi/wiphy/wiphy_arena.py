@@ -127,7 +127,8 @@ class Arena:
         shutil.rmtree(os.path.join(d, "work"), ignore_errors=True)
         os.makedirs(os.path.join(d, "gen"))
         self.sh(d, "-a", *SOURCES)
-        self.sh(d, "-e", TOP, *["-g%s=%s" % kv for kv in generics.items()])
+        # NVC_JIT_THRESHOLD=0: nvc (42a95e2b2) may hang if it compiles a function to machine code while a design is elaborated
+        self.sh(d, "-e", TOP, *["-g%s=%s" % kv for kv in generics.items()], env=dict(NVC_JIT_THRESHOLD="0"))
         self.sh(d, "-r", "--stop-time=1fs", "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libresolver.so"), TOP,
                 env=dict(NVC_RESOLVER_DIR=os.path.join(d, "gen"), NVC_RCMODE="none", SV2VHDL_FORWARD_GENERICS="1",
                          PYTHONPATH=self.sv))
@@ -136,7 +137,7 @@ class Arena:
         if not wrapper:
             raise SystemExit("the resolver plugin wrote no wrapper in %s/gen" % d)
         self.sh(d, "-a", *[os.path.join("gen", f) for f in gen if f not in wrapper], os.path.join("gen", wrapper[0]),
-                "-e", "resolved_" + TOP)
+                "-e", "resolved_" + TOP, env=dict(NVC_JIT_THRESHOLD="0"))
 
     def run_cmd(self):
         return self.nvc + ["-r", "--load=" + os.path.join(self.nb, "lib", "sv2vhdl", "libarena.so"), "resolved_" + TOP]
