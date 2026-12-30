@@ -17,7 +17,8 @@ One core of a Threadripper PRO 5955WX (WSL, 2026-12-29), 1500-octet frames, medi
 
 Every listener decoding every 54 Mb/s frame, 16 threads: 16 listeners 1.33x, 32 0.71x.
 
-These are averages.  Single frames took up to twice their air time (the system's scheduling, not looked into), and a
-frame is decoded only once all of it is there: about 73 us at 54 Mb/s, where an acknowledgement is due after 16 us.
+`python3 wifi_rt.py live` runs two stations against the wall clock with a receiver that works symbol by symbol: the
+acknowledgement is ready about 3 us after a 54 Mb/s frame (16 allowed), but 1 to 2 in 100 come late on WSL.
+[FEASIBILITY.md](FEASIBILITY.md) has the figures and what other kinds of link would need.
 
 Not here: frame detection and timing, carrier offset, overlapping senders, compression, gain control, a MAC.

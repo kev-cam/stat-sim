@@ -7,6 +7,7 @@ wifi_rt.py -- how close to real time: baseband software joined to a spectral RF 
 
     make                  builds libwifi_rt.so (g++, FFTW for the comparison)
     wifi_rt.py check      the C++ baseband against ../wifi_phy.py; the spectral RF against the sampled one
+    wifi_rt.py live       two stations against the wall clock: is the acknowledgement ready in 16 us?
     wifi_rt.py bench      air time / wall time, stage by stage, spectral and sampled, one core and several
 """
 import argparse
@@ -14,6 +15,7 @@ import ctypes
 import math
 import os
 import sys
+import zlib
 
 import numpy as np
 
@@ -65,6 +67,28 @@ def bench(rate, octets, frames, listeners=1, threads=1, over_samples=0, taps=8, 
     r = np.zeros(10)
     lib.rt_bench(I(rate), I(octets), I(frames), I(listeners), I(threads), I(over_samples), I(taps), D(gain), D(noise), D(floor), U(seed), ptr(r))
     return dict(zip(("air", "wall", "tx", "rf", "rx", "lost", "evm", "longest", "decode", "reply"), r))
+
+
+def live_receive(y):
+    b, psdu, n = pack(y), np.zeros(4096, np.uint8), I()
+    got = lib.rt_live_receive(ptr(b), I(len(b)), ptr(psdu), ctypes.byref(n))
+    return got, bytes(psdu[:n.value])
+
+
+def with_fcs(body):
+    return body + zlib.crc32(body).to_bytes(4, "little")
+
+
+def live(rate, octets, frames, cpus, taps=8, gain=1e-6, noise=LINE_NOISE, floor=FLOOR, seed=1):
+    reply, late, work, acked = np.zeros(frames), np.zeros(frames), np.zeros(frames), np.zeros(frames, np.int32)
+    lib.rt_live(I(rate), I(octets), I(frames), I(cpus[0]), I(cpus[1]), I(taps), D(gain), D(noise), D(floor), U(seed), ptr(reply), ptr(late), ptr(work), ptr(acked))
+    return reply, late, work, acked
+
+
+def pauses(cpu, seconds):
+    gap = np.zeros(1000000)
+    n = lib.rt_pauses(I(cpu), D(seconds), ptr(gap), I(len(gap)))
+    return gap[:n]
 
 
 def python_receive(y):
@@ -152,6 +176,26 @@ def check():
             n8, n16, total = n8 + v[0], n16 + v[1], total + 25
     lib.rt_wide(I(0))
     say(0.05 * total < n16 < 0.5 * total and n8 < 1.03 * n16, "8-bit decoder against 16-bit, frames lost in fading", "%d and %d of %d" % (n8, n16, total))
+    # the live receiver, symbol by symbol, against the whole-frame one
+    good = same = wrong = lost = lost_whole = n = 0
+    for rate in RATES:
+        for octets in (14, 15, 60, 333, 1500, 4095):
+            psdu = with_fcs(rng.integers(0, 256, octets - 4, np.uint8).tobytes())
+            good += live_receive(transmit(psdu, rate, int(rng.integers(0, 127)))) == (1, psdu)
+    say(good == 48, "live receiver: all rates, 14 to 4095 octets, no noise", "%d of 48" % good)
+    for rate, snr in ((6, 5), (12, 8), (24, 14), (36, 18), (54, 23)):
+        for t in range(400):
+            psdu = with_fcs(rng.integers(0, 256, 496, np.uint8).tobytes())
+            y, _ = channel(transmit(psdu, rate, t % 127), 20000 + t, 8, 1e-6, math.sqrt(1e-6 / 52 / 10 ** (snr / 10)), 0, 0)
+            got, out = live_receive(y)
+            whole = receive(y)[0] == psdu
+            n += 1
+            wrong += got == 1 and out != psdu
+            lost += got != 1
+            lost_whole += not whole
+            same += (got == 1) == whole
+    say(not wrong and 0.05 * n < lost < 0.5 * n and lost < 1.05 * lost_whole + 5, "the same frames lost in fading, none let through wrong",
+        "%d and %d of %d, %d wrong, alike in %d" % (lost, lost_whole, n, wrong, same))
     # EVM over level against the radios' budget
     worst = 0.0
     for dbm in (-85, -75, -65, -45):
@@ -190,11 +234,34 @@ def table(threads):
         sys.stdout.flush()
 
 
+def live_table(cpus, seconds):
+    q = (50, 99, 99.9, 100)
+    print("a loop that only reads the clock, %d s on each of the two cores: its pauses over 1 us" % 5)
+    for c in cpus:
+        g = pauses(c, 5)
+        print("  core %2d: %6d pauses, %5d over 4 us, %4d over 12 us, longest %.0f us" % (c, len(g), (g > 4).sum(), (g > 12).sum(), g.max(initial=0)))
+        sys.stdout.flush()
+    print("frame -> acknowledgement ready, us after the frame's end (due: 16); 1500 octets, 8 echoes, -30 dBm, cores %d and %d" % tuple(cpus))
+    print("%5s %7s %6s | %28s | %7s %9s | %s" % ("Mb/s", "frames", "lost", "reply: median 99% 99.9% most", "missed", "ACK heard", "work on one symbol: median of the longest, most (4 us)"))
+    for rate in (6, 24, 54):
+        air = 16 + 4 * (phy.data_symbol_count(rate, 1500) + 1)
+        n = int(1e6 * seconds / (air + 98))
+        reply, late, work, acked = live(rate, 1500, n, cpus)
+        r = reply[reply >= 0]
+        print("%5d %7d %6d | %s | %3d %.3f%% %7d | %.1f %.0f" % (rate, n, (reply < 0).sum(), " ".join("%6.1f" % v for v in np.percentile(r, q)),
+                                                               (r > 16).sum(), 100 * np.mean(r > 16), acked.sum(), np.median(work), work.max()))
+        sys.stdout.flush()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("check", "bench"))
+    ap.add_argument("cmd", choices=("check", "bench", "live"))
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--cpus", type=int, nargs=2, default=(8, 12), help="live: the two stations' cores")
+    ap.add_argument("--seconds", type=float, default=8, help="live: of air time a rate")
     o = ap.parse_args()
+    if o.cmd == "live":
+        return live_table(o.cpus, o.seconds)
     if o.cmd == "bench":
         return table(o.threads)
     failed = check()

@@ -15,11 +15,14 @@
 #include <fftw3.h>
 #include <immintrin.h>
 #include <omp.h>
+#include <sched.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 static const int K = 64, CP = 16;
@@ -240,57 +243,70 @@ static void viterbi16(const int8_t *soft, int n, uint8_t *bits, std::vector<uint
 static const int SOFT = 21, FAR = 8, WARM = 64, TAIL = 128;
 static_assert(SOFT * FAR + 2 * 2 * SOFT <= 255, "costs overflow");
 
+// one step: in the two soft bits, u and v the costs of states 0 .. 31 and 32 .. 63 -> a bit a state, 1: from the odd predecessor
+static inline uint64_t step(const int8_t *in, bool level, __m256i &u, __m256i &v)
+{
+    const __m256i ga = _mm256_load_si256((const __m256i *)T.ga), gb = _mm256_load_si256((const __m256i *)T.gb);
+    const __m256i zero = _mm256_setzero_si256(), low = _mm256_set1_epi16(255);
+    const __m256i a = _mm256_sign_epi8(_mm256_set1_epi8(in[0]), ga), b = _mm256_sign_epi8(_mm256_set1_epi8(in[1]), gb);
+    const __m256i q = _mm256_add_epi8(_mm256_max_epi8(a, zero), _mm256_max_epi8(b, zero));      // of the branches with both bits inverted
+    const __m256i p = _mm256_sub_epi8(q, _mm256_add_epi8(a, b));
+    const __m256i even = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_and_si256(u, low), _mm256_and_si256(v, low)), 0xD8);
+    const __m256i odd = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_srli_epi16(u, 8), _mm256_srli_epi16(v, 8)), 0xD8);
+    const __m256i e0 = _mm256_adds_epu8(even, p), o0 = _mm256_adds_epu8(odd, q);
+    const __m256i e1 = _mm256_adds_epu8(even, q), o1 = _mm256_adds_epu8(odd, p);
+    u = _mm256_min_epu8(e0, o0);
+    v = _mm256_min_epu8(e1, o1);
+    const uint32_t lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(u, e0)), hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, e1));
+    if (level) {                                                        // take the smallest off
+        const __m256i w = _mm256_min_epu8(u, v);
+        __m128i z = _mm_min_epu8(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+        z = _mm_minpos_epu16(_mm_min_epu8(z, _mm_srli_epi16(z, 8)));
+        const __m256i m = _mm256_broadcastb_epi8(z);
+        u = _mm256_sub_epi8(u, m);
+        v = _mm256_sub_epi8(v, m);
+    }
+    return ~((uint64_t)hi << 32 | lo);
+}
+
+static inline void from_zero(__m256i &u, __m256i &v)                    // costs when the coder starts from state 0
+{
+    v = _mm256_set1_epi8((char)(SOFT * FAR));
+    u = _mm256_insert_epi8(v, 0, 0);
+}
+
+static inline unsigned cheapest(__m256i u, __m256i v)
+{
+    alignas(32) uint8_t m[64];
+    _mm256_store_si256((__m256i *)m, u);
+    _mm256_store_si256((__m256i *)(m + 32), v);
+    unsigned s = 0;
+    for (int i = 1; i < 64; i++)
+        if (m[i] < m[s])
+            s = i;
+    return s;
+}
+
 template <int L> static void viterbi_lanes(const int8_t *soft, int n, uint8_t *bits, std::vector<uint64_t> &dec)
 {
     const int part = (n + L - 1) / L, len = L == 1 ? n : part + WARM + TAIL;
     if ((int)dec.size() < L * len)
         dec.resize(L * len);
     int from[L];
-    const __m256i ga = _mm256_load_si256((const __m256i *)T.ga), gb = _mm256_load_si256((const __m256i *)T.gb);
-    const __m256i zero = _mm256_setzero_si256(), low = _mm256_set1_epi16(255);
     __m256i u[L], v[L];
     for (int l = 0; l < L; l++) {
         const int f = l * part - WARM;
         from[l] = f < 0 ? 0 : f > n - len ? n - len : f;
-        u[l] = v[l] = zero;
+        u[l] = v[l] = _mm256_setzero_si256();
     }
-    v[0] = _mm256_set1_epi8((char)(SOFT * FAR));                         // the first starts from state 0
-    u[0] = _mm256_insert_epi8(v[0], 0, 0);
+    from_zero(u[0], v[0]);
     uint64_t *keep = dec.data();
     for (int t = 0; t < len; t++)
-        for (int l = 0; l < L; l++) {
-            const int8_t *in = soft + 2 * (from[l] + t);
-            const __m256i a = _mm256_sign_epi8(_mm256_set1_epi8(in[0]), ga), b = _mm256_sign_epi8(_mm256_set1_epi8(in[1]), gb);
-            const __m256i q = _mm256_add_epi8(_mm256_max_epi8(a, zero), _mm256_max_epi8(b, zero));      // of the branches with both bits inverted
-            const __m256i p = _mm256_sub_epi8(q, _mm256_add_epi8(a, b));
-            const __m256i even = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_and_si256(u[l], low), _mm256_and_si256(v[l], low)), 0xD8);
-            const __m256i odd = _mm256_permute4x64_epi64(_mm256_packus_epi16(_mm256_srli_epi16(u[l], 8), _mm256_srli_epi16(v[l], 8)), 0xD8);
-            const __m256i e0 = _mm256_adds_epu8(even, p), o0 = _mm256_adds_epu8(odd, q);
-            const __m256i e1 = _mm256_adds_epu8(even, q), o1 = _mm256_adds_epu8(odd, p);
-            __m256i x = _mm256_min_epu8(e0, o0), y = _mm256_min_epu8(e1, o1);
-            const uint32_t lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, e0)), hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(y, e1));
-            keep[(size_t)t * L + l] = ~((uint64_t)hi << 32 | lo);         // 1: from the odd predecessor
-            if (t & 1) {
-                const __m256i w = _mm256_min_epu8(x, y);
-                __m128i z = _mm_min_epu8(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
-                z = _mm_minpos_epu16(_mm_min_epu8(z, _mm_srli_epi16(z, 8)));
-                const __m256i m = _mm256_broadcastb_epi8(z);
-                x = _mm256_sub_epi8(x, m);
-                y = _mm256_sub_epi8(y, m);
-            }
-            u[l] = x;
-            v[l] = y;
-        }
+        for (int l = 0; l < L; l++)
+            keep[(size_t)t * L + l] = step(soft + 2 * (from[l] + t), t & 1, u[l], v[l]);
     unsigned s[L];
-    for (int l = 0; l < L; l++) {
-        alignas(32) uint8_t m[64];
-        _mm256_store_si256((__m256i *)m, u[l]);
-        _mm256_store_si256((__m256i *)(m + 32), v[l]);
-        s[l] = 0;
-        for (int i = 1; i < 64; i++)
-            if (m[i] < m[s[l]])
-                s[l] = i;
-    }
+    for (int l = 0; l < L; l++)
+        s[l] = cheapest(u[l], v[l]);
     int first[L];
     unsigned count[L];
     for (int l = 0; l < L; l++) {                                         // the steps of a stretch that are its own
@@ -396,98 +412,217 @@ static double since(Clock::time_point t) { return std::chrono::duration<double>(
 
 struct Work { double t_dec = 0; std::vector<uint8_t> tx, bits; std::vector<int8_t> soft; std::vector<uint64_t> dec; std::vector<Lines> x, y; };
 
-// -> octets of the PSDU, 0 if SIGNAL is not valid.  evm: error over reference power of the data points.
-static int receive(const Lines *y, int count, uint8_t *psdu, float *evm, Work &w)
-{
+// what a receiver does with each symbol, up to soft bits
+struct Receiver {
     Estimate h;
-    for (int k = 0; k < K; k++) {
-        const float s = T.ltf[k] * 0.5f;                                // the lines' scale is in it: an equalised point is the constellation's
-        h.re[k] = (y[0].re[k] + y[1].re[k]) * s;
-        h.im[k] = (y[0].im[k] + y[1].im[k]) * s;
-        const float p = h.re[k] * h.re[k] + h.im[k] * h.im[k];
-        h.g[k] = p > 0 ? 1.0f / p : 0.0f;
+    float weight[48], mean, lim, err;
+    const Rate *r;
+    int octets, symbols;
+
+    // two long training symbols and SIGNAL -> is it a frame?
+    bool open(const Lines *y, Work &w)
+    {
+        for (int k = 0; k < K; k++) {
+            const float s = T.ltf[k] * 0.5f;                            // the lines' scale is in it: an equalised point is the constellation's
+            h.re[k] = (y[0].re[k] + y[1].re[k]) * s;
+            h.im[k] = (y[0].im[k] + y[1].im[k]) * s;
+            const float p = h.re[k] * h.re[k] + h.im[k] * h.im[k];
+            h.g[k] = p > 0 ? 1.0f / p : 0.0f;
+        }
+        float re[48], im[48];
+        equalise(y[2], h, 0, re, im);
+        int8_t s0[48];
+        alignas(32) float b[288];
+        uint8_t sig[24];
+        lim = g_wide ? 127 : SOFT;
+        err = mean = 0;
+        for (int c = 0; c < 48; c++) {
+            weight[c] = 1.0f / fmaxf(h.g[T.data[c]], 1e-30f);
+            mean += weight[c] / 48;
+        }
+        for (int c = 0; c < 48; c++)
+            b[c] = re[c] * weight[c] / mean * lim * 0.5f;
+        collect(b, RATES[0], lim, s0);
+        (g_wide ? viterbi16 : viterbi)(s0, 24, sig, w.dec);
+        r = nullptr;
+        for (const Rate &q : RATES)
+            if (q.bits[0] == sig[0] && q.bits[1] == sig[1] && q.bits[2] == sig[2] && q.bits[3] == sig[3])
+                r = &q;
+        octets = 0;
+        int parity = sig[4] << 1;
+        for (int i = 0; i < 12; i++)
+            octets |= sig[5 + i] << i;
+        for (int i = 0; i < 18; i++)
+            parity ^= sig[i];
+        for (int i = 18; i < 24; i++)
+            parity |= sig[i] << 1;
+        if (!r || parity || !octets)
+            return false;
+        symbols = symbols_of(*r, octets);
+        for (int c = 0; c < 48; c++)                                    // the carrier's power against the mean (the noise is the same on all)
+            weight[c] *= lim * (g_wide ? 0.1f : 0.15f) / mean;          // the best of 0.05 .. 0.3 by frames lost
+        return true;
     }
-    float re[48], im[48], weight[48];
-    equalise(y[2], h, 0, re, im);
-    int8_t s0[48];
-    alignas(32) float b[288];
-    const float lim = g_wide ? 127 : SOFT;
-    uint8_t sig[24];
-    float mean = 0;
-    for (int c = 0; c < 48; c++)
-        mean += 1.0f / fmaxf(h.g[T.data[c]], 1e-30f);
-    mean /= 48;
-    for (int c = 0; c < 48; c++)
-        weight[c] = 1.0f / fmaxf(h.g[T.data[c]], 1e-30f);
-    for (int c = 0; c < 48; c++)
-        b[c] = re[c] * weight[c] / mean * lim * 0.5f;
-    collect(b, RATES[0], lim, s0);
-    (g_wide ? viterbi16 : viterbi)(s0, 24, sig, w.dec);
-    const Rate *r = nullptr;
-    for (const Rate &q : RATES)
-        if (q.bits[0] == sig[0] && q.bits[1] == sig[1] && q.bits[2] == sig[2] && q.bits[3] == sig[3])
-            r = &q;
-    int octets = 0, parity = sig[4] << 1;
-    for (int i = 0; i < 12; i++)
-        octets |= sig[5 + i] << i;
-    for (int i = 0; i < 18; i++)
-        parity ^= sig[i];
-    for (int i = 18; i < 24; i++)
-        parity |= sig[i] << 1;
-    if (!r || parity || !octets)
-        return 0;
-    const int ns = symbols_of(*r, octets), n = ns * r->ndbps, bp = r->nbpsc, half = bp > 1 ? bp / 2 : 1;
-    if (ns + 3 > count)
-        return 0;
-    w.soft.resize(2 * n + 8);
-    w.bits.resize(n);
-    // weights: the carrier's power against the mean (the noise is the same on all lines)
-    const float km = T.kmod[bp], unit = 1.0f / km, top = (float)((1 << half) - 1);
-    float wt[48], u[48], v[48];
-    for (int c = 0; c < 48; c++)
-        wt[c] = weight[c] / mean * lim * (g_wide ? 0.1f : 0.15f);           // the best of 0.05 .. 0.3 by frames lost
-    int8_t *o = w.soft.data();
-    float err = 0, ref = 0;
-    for (int s = 0; s < ns; s++) {
-        equalise(y[3 + s], h, s + 1, re, im);
+
+    // data symbol s -> 2 ndbps soft bits
+    void soft(const Lines &y, int s, int8_t *o)
+    {
+        const int bp = r->nbpsc, half = bp > 1 ? bp / 2 : 1;
+        const float km = T.kmod[bp], unit = 1.0f / km, top = (float)((1 << half) - 1);
+        float re[48], im[48], u[48], v[48];
+        alignas(32) float b[288];
+        equalise(y, h, s + 1, re, im);
         for (int c = 0; c < 48; c++) {
             u[c] = re[c] * unit;
             v[c] = im[c] * unit;
         }
-        err += soft_axis(u, wt, half, top, b) * km * km;
+        err += soft_axis(u, weight, half, top, b) * km * km;
         if (bp > 1)
-            err += soft_axis(v, wt, half, top, b + 48 * half) * km * km;
+            err += soft_axis(v, weight, half, top, b + 48 * half) * km * km;
         else
             for (int c = 0; c < 48; c++)
                 err += v[c] * v[c];
-        ref += 48;
-        collect(b, *r, lim, o + 2 * r->ndbps * s);
+        collect(b, *r, lim, o);
     }
-    *evm = err / ref;
-    uint8_t *d = w.bits.data();
-    const auto t0 = Clock::now();
-    (g_wide ? viterbi16 : viterbi)(o, n, d, w.dec);
-    w.t_dec += since(t0);
-    // the scrambler's state from the seven zeros SERVICE starts with
-    int s = 0;
-    for (; s < 127; s++) {
+};
+
+// where in its sequence the scrambler was, from the seven zeros SERVICE starts with; -1: nowhere
+static int scrambler_at(const uint8_t *d)
+{
+    for (int s = 0; s < 127; s++) {
         int e = 0;
         for (int i = 0; i < 7; i++)
-            e |= T.scr[(s + i) % 127] ^ d[i];
+            e |= T.run[s + i] ^ d[i];
         if (!e)
-            break;
+            return s;
     }
-    if (s == 127)
+    return -1;
+}
+
+static inline uint8_t octet_of(const uint8_t *d, int s)                 // eight decoded bits, the scrambler at s
+{
+    uint64_t v, m;
+    memcpy(&v, d, 8);
+    memcpy(&m, T.run + s, 8);
+    return _pext_u64(v ^ m, 0x0101010101010101ULL);
+}
+
+// a whole frame -> octets of the PSDU, 0 if SIGNAL is not valid.  evm: error over reference power of the data points.
+static int receive(const Lines *y, int count, uint8_t *psdu, float *evm, Work &w)
+{
+    Receiver q;
+    if (!q.open(y, w) || q.symbols + 3 > count)
+        return 0;
+    const int nd = q.r->ndbps, n = q.symbols * nd;
+    w.soft.resize(2 * n + 8);
+    w.bits.resize(n);
+    for (int s = 0; s < q.symbols; s++)
+        q.soft(y[3 + s], s, w.soft.data() + 2 * nd * s);
+    *evm = q.err / (48 * q.symbols);
+    const auto t0 = Clock::now();
+    (g_wide ? viterbi16 : viterbi)(w.soft.data(), n, w.bits.data(), w.dec);
+    w.t_dec += since(t0);
+    int s = scrambler_at(w.bits.data());
+    if (s < 0)
         return 0;
     s = (s + 16) % 127;
-    for (int i = 0; i < octets; i++, s = (s + 8) % 127) {
-        uint64_t v, m;
-        memcpy(&v, d + 16 + 8 * i, 8);
-        memcpy(&m, T.run + s, 8);
-        psdu[i] = _pext_u64(v ^ m, 0x0101010101010101ULL);
-    }
-    return octets;
+    for (int i = 0; i < q.octets; i++, s = (s + 8) % 127)
+        psdu[i] = octet_of(w.bits.data() + 16 + 8 * i, s);
+    return q.octets;
 }
+
+// The frame check sequence, a few octets at a time.
+static struct Crc {
+    uint32_t t[256];
+    Crc()
+    {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0);
+            t[i] = c;
+        }
+    }
+    uint32_t run(uint32_t c, const uint8_t *p, int n) const
+    {
+        while (n-- > 0)
+            c = c >> 8 ^ t[(c ^ *p++) & 255];
+        return c;
+    }
+} FCS;
+static const uint32_t FCS_GOOD = 0xDEBB20E3u;                             // left when the FCS itself has gone through
+
+// The live receiver: a symbol at a time, all that can be done with it done at once, so that after a frame's last
+// symbol only that symbol is left.  Bits are settled CHUNK or more at a time, TAIL steps behind the newest.
+struct Live {
+    static const int CHUNK = 192, MOST = 4095 * 8 + 22 + 216;
+    Receiver q;
+    Work w;
+    __m256i u, v;
+    Lines head[3];
+    int seen, steps, settled, octets, scr;                              // symbols, decoder steps, bits out, octets out, scrambler
+    uint32_t crc;
+    std::vector<uint64_t> keep;
+    std::vector<uint8_t> bits;
+    uint8_t psdu[4096];
+    Live() : keep(MOST), bits(MOST + 8) { reset(); }
+    void reset() { seen = 0; }
+
+    void settle(int upto)
+    {
+        unsigned s = cheapest(u, v);
+        int t = steps - 1;
+        for (; t >= upto; t--)
+            s = ((s << 1) & 63) | (unsigned)(keep[t] >> s & 1);
+        for (; t >= settled; t--) {
+            bits[t] = s >> 5;
+            s = ((s << 1) & 63) | (unsigned)(keep[t] >> s & 1);
+        }
+        if (!settled)
+            scr = scrambler_at(bits.data());
+        settled = upto;
+        if (scr < 0)
+            return;
+        const int from = octets;
+        for (; octets < q.octets && 24 + 8 * octets <= settled; octets++)
+            psdu[octets] = octet_of(bits.data() + 16 + 8 * octets, (scr + 16 + 8 * octets) % 127);
+        crc = FCS.run(crc, psdu + from, octets - from);
+    }
+
+    // -> 0: more to come, 1: a frame with a good FCS is in psdu[0 .. octets), -1: a frame is lost
+    int push(const Lines &y)
+    {
+        if (seen < 3) {
+            head[seen++] = y;
+            if (seen < 3)
+                return 0;
+            if (!q.open(head, w))
+                return -1;
+            from_zero(u, v);
+            steps = settled = octets = 0;
+            scr = -1;
+            crc = ~0u;
+            return 0;
+        }
+        const int nd = q.r->ndbps, s = seen++ - 3;
+        int8_t soft[432];
+        q.soft(y, s, soft);
+        __m256i a = u, b = v;
+        uint64_t *k = keep.data() + steps;
+        for (int t = 0; t < nd; t++)                                    // ndbps is even
+            k[t] = step(soft + 2 * t, t & 1, a, b);
+        u = a;
+        v = b;
+        steps += nd;
+        if (s + 1 == q.symbols) {
+            settle(steps);
+            return scr >= 0 && crc == FCS_GOOD ? 1 : -1;
+        }
+        if (steps - TAIL - settled >= CHUNK)
+            settle(steps - TAIL);
+        return 0;
+    }
+};
 
 // ---------------------------------------------------------------------------------------------- noise
 // eight xoshiro128+ generators side by side and Box-Muller, vectorised by the compiler
@@ -787,6 +922,157 @@ void rt_bench(int mbps, int octets, int frames, int listeners, int threads, int 
     res[8] = 0;
     for (const Work &v : w)
         res[8] += v.t_dec;
+}
+
+// lines -> what the live receiver makes of them: 1 good, -1 lost, 0 unfinished
+int rt_live_receive(const float *in, int count, uint8_t *psdu, int *octets)
+{
+    static thread_local Live v;
+    v.reset();
+    Lines y;
+    int got = 0;
+    for (int s = 0; s < count && !got; s++) {
+        memcpy(&y, in + s * 2 * K, sizeof y);
+        got = v.push(y);
+    }
+    *octets = got ? v.octets : 0;
+    memcpy(psdu, v.psdu, sizeof v.psdu);
+    return got;
+}
+
+uint32_t rt_fcs(const uint8_t *p, int n) { return ~FCS.run(~0u, p, n); }
+
+static void pin(int cpu)
+{
+    cpu_set_t c;
+    CPU_ZERO(&c);
+    CPU_SET(cpu, &c);
+    sched_setaffinity(0, sizeof c, &c);
+}
+
+typedef std::chrono::duration<double, std::micro> Micros;
+static double now_us(void) { return Micros(Clock::now().time_since_epoch()).count(); }
+static double wait_until(double t)
+{
+    double n;
+    while ((n = now_us()) < t)
+        _mm_pause();
+    return n;
+}
+
+// What the machine itself does to a loop that only reads the clock: every pause over 1 us -> gap[], how many
+int rt_pauses(int cpu, double seconds, double *gap, int most)
+{
+    int n = 0;
+    std::thread([&] {
+        pin(cpu);
+        double a = now_us();
+        const double end = a + 1e6 * seconds;
+        while (a < end && n < most) {
+            const double b = now_us();
+            if (b - a > 1)
+                gap[n++] = b - a;
+            a = b;
+        }
+    }).join();
+    return n;
+}
+
+// Two stations, a thread and a core each, against the wall clock.  A sends a frame; its symbols reach B as each has
+// been on the air; B decodes, checks the FCS and has SIFS = 16 us from the frame's end to have its acknowledgement
+// ready.  A receives that in the same way; the next frame follows 34 us (DIFS) after.
+// Per frame: reply[] us from the end of the frame to the acknowledgement ready to send (-1: frame lost),
+//            late[]  the most any symbol before the last was done after its arrival, us
+//            acked[] 1: A decoded the acknowledgement
+//            work[]  the longest B was at one symbol, us
+void rt_live(int mbps, int octets, int frames, int cpu_a, int cpu_b, int taps, double gain, double noise, double floor, uint64_t seed,
+             double *reply, double *late, double *work, int *acked)
+{
+    struct alignas(64) Air {
+        std::atomic<int> number{0};                                     // of the frame now described
+        double start;
+        int count;
+        std::vector<Lines> x;
+    } data, ack;
+    data.x.resize(1400);
+    ack.x.resize(16);
+    const double SIFS = 16, DIFS = 34;
+    const Channel ch = make_channel(seed, taps, gain, noise, floor);        // the same both ways
+    const auto arrives = [](const Air &a, int s) { return a.start + (s < 2 ? 16 : 16 + 4 * (s - 1)); };       // the end of symbol s
+
+    std::thread b([&] {
+        pin(cpu_b);
+        Live rx;
+        Noise rng(seed + 1);
+        std::vector<uint8_t> tmp;
+        for (int f = 0; f < frames; f++) {
+            while (data.number.load(std::memory_order_acquire) != f + 1)
+                _mm_pause();
+            rx.reset();
+            int got = 0, s = 0;
+            double behind = 0, longest = 0;
+            for (; s < data.count && !got; s++) {
+                const double due = arrives(data, s), t = wait_until(due);
+                Lines y;
+                spectral(&data.x[s], 1, ch, rng, &y);
+                got = rx.push(y);
+                const double e = now_us();
+                longest = fmax(longest, e - t);
+                if (!got)
+                    behind = fmax(behind, e - due);
+            }
+            const double end = arrives(data, data.count - 1);
+            if (got == 1) {
+                uint8_t p[14] = {0xD4, 0, 0, 0};
+                memcpy(p + 4, rx.psdu + 10, 6);                         // to whom the frame came from
+                const uint32_t c = rt_fcs(p, 10);
+                memcpy(p + 10, &c, 4);
+                ack.count = transmit(p, 14, *rate_of(mbps >= 24 ? 24 : mbps >= 12 ? 12 : 6), f % 127, ack.x.data(), tmp);
+                reply[f] = now_us() - end;
+            } else {
+                ack.count = 0;
+                reply[f] = -1;
+            }
+            late[f] = behind;
+            work[f] = longest;
+            ack.start = end + SIFS;
+            ack.number.store(f + 1, std::memory_order_release);
+        }
+    });
+    std::thread a([&] {
+        pin(cpu_a);
+        Live rx;
+        Noise rng(seed + 2);
+        std::vector<uint8_t> p(octets), tmp;
+        uint64_t z = seed;
+        double free_at = now_us() + 1000;
+        for (int f = 0; f < frames; f++) {
+            for (uint8_t &v : p) {
+                z = z * 6364136223846793005ULL + 1442695040888963407ULL;
+                v = z >> 56;
+            }
+            const uint32_t c = rt_fcs(p.data(), octets - 4);
+            memcpy(p.data() + octets - 4, &c, 4);
+            data.count = transmit(p.data(), octets, *rate_of(mbps), f % 127, data.x.data(), tmp);
+            data.start = fmax(free_at, now_us() + 1);
+            const double end = arrives(data, data.count - 1);
+            data.number.store(f + 1, std::memory_order_release);
+            while (ack.number.load(std::memory_order_acquire) != f + 1)
+                _mm_pause();
+            int got = 0;
+            rx.reset();
+            for (int s = 0; s < ack.count && !got; s++) {
+                wait_until(arrives(ack, s));
+                Lines y;
+                spectral(&ack.x[s], 1, ch, rng, &y);
+                got = rx.push(y);
+            }
+            acked[f] = got == 1 && rx.octets == 14 && rx.psdu[0] == 0xD4 && !memcmp(rx.psdu + 4, p.data() + 10, 6);
+            free_at = end + SIFS + 16 + 4 * 8 + DIFS;
+        }
+    });
+    a.join();
+    b.join();
 }
 
 }
