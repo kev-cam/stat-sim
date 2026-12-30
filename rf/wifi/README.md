@@ -9,8 +9,9 @@ channel access, host interface), and this page says how, what the bench checks a
 The modem runs twice over.  On a wire, at its converters' samples, with frames from the reference put
 on the wire beside it; and in the air: behind a model of its board's radio chip, with an antenna, some
 metres of free space from the reference's station, in the arena that this directory's neighbours
-share (see [In the arena](#in-the-arena)).  What is not here yet is a tester that answers in real
-time, and anything between the antennas but free space (see [Limits](#limits)).
+share (see [In the arena](#in-the-arena)).  A tester that joins a
+device and answers it while the simulation runs is in [`tester`](tester/README.md).  What is not here
+yet is anything between the antennas but free space (see [Limits](#limits)).
 
 ## The parts
 
@@ -518,7 +519,6 @@ The files are analysed with `--relaxed` (a shared variable that is not of a prot
 - The Wi-Fi arena is a band of its own.  Bluetooth and Wi-Fi at 2.4 GHz do not meet in it yet (two
   grids).  A receiver hears what is within 10 MHz of its carrier with nothing filtered: the part of
   a neighbouring channel that is over the edge of its 20 MHz comes back in at the other edge.
-- The reference is in Python and its frames are made before the run; it answers a modem only by
-  running a scenario twice.  A tester inside the simulation, as `../cc2652r` has one, is the next
-  step; `wifi_phy.py` is what its VHDL would be checked against.
+- In the benches of this page the reference's frames are made before the run.  The tester that
+  answers a device while it runs is in [`tester`](tester/README.md).
 - One outside design so far.

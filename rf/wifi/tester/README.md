@@ -1,0 +1,76 @@
+# A Wi-Fi tester inside the simulation
+
+A station that answers: it finds a device over the air of the arena, joins it or lets it join, puts it through its
+tests and prints a line for each.  802.11a/g (OFDM, 20 MHz), open networks.
+
+    make                                             libwifi_station.so (g++, FFTW)
+    python3 station_check.py                         its radio by itself, against ../wifi_phy.py
+    NB=... python3 selftest.py --work DIR            a device that ought to pass, then with ten faults, one at a time
+    NB=... WIPHY_SRC=... WIPHY_HOST_PKG=... \
+        python3 ../wiphy/wiphy_tester.py --work DIR ap|client|both      bladeRF-wiphy (about 7 minutes a part)
+
+| part | file |
+|---|---|
+| antenna's side, called every 50 ns | `wifi_tester.vhd` |
+| radio, and the MAC that cannot wait: ACK, CTS, carrier sense, backoff | `wifi_station.cpp`, on `../rt/wifi_baseband.h` |
+| scripts: the tests, and an access point's and a station's software for a device without its own | `wifi_tester.py` |
+
+The simulation stands still while a script thinks, so scripts are read from top to bottom ("send, wait for") and a run
+is the same every time.  `tester.log` in the run's directory has every frame.
+
+## The tests
+
+| step | what is asked |
+|---|---|
+| beacon, beacon time, probe, authenticate, associate | the device as an access point: found and joined; as a station: that it asks, and acknowledges the answers |
+| ack, ack time, ack rate | data at the 8 rates acknowledged; 16 us (SIFS and signal extension) within 0.9; at the highest basic rate not above the frame's |
+| echo, tx quality, carrier | the data come back; EVM within the rate's limit, the tester's noise taken off; 25 ppm |
+| not for it, bad FCS | no ACK to another's frame or a broken one |
+| rts | CTS in 16 us |
+| retry | without an ACK: sent again, Retry bit, same sequence number |
+| difs, backoff, defer | gaps between its frames; their spread in slots; a channel that is busy |
+| last symbol | every OFDM symbol the frame's length calls for |
+
+Use it within some 60 m at 0 dBm: further off the link itself loses the fast rates, and the tests say so as failures.
+
+## What it finds in bladeRF-wiphy
+
+Commit `8623814`, 10 m away, 2026-12-29; the lines that fail.
+
+As an access point (12 other steps pass):
+
+    FAIL  ack time     6.38 to 12.28 us after the frame; 16 within 0.9
+    FAIL  ack rate     6 for 12 (12), 6 for 18 (12), 6 for 24 (24), 6 for 36 (24), 6 for 48 (24), 6 for 54 (24) Mb/s: sent for frame (due)
+    FAIL  rts          no CTS
+    FAIL  difs         between its frames 25.00 to 601.40 us after the ACK; 34 at least
+    FAIL  backoff      9 gaps, in slots after DIFS: [-1, 63]; 0 to 15 at random
+    FAIL  defer        the channel busy with another's frame, its next starts 25.1, 601.2, 25.3, 601.2 us after that; 34 at least
+    FAIL  last symbol  missing in frames of 34 octets at 6 Mb/s, 136 octets at 6 Mb/s, 139 octets at 6 Mb/s
+
+As a station (9 other steps pass):
+
+    FAIL  ack          data at 0 of 8 rates acknowledged; not at 6, 9, 12, 18, 24, 36, 48, 54 Mb/s
+    FAIL  ack time     6.38 to 10.28 us after the frame; 16 within 0.9
+    FAIL  rts          no CTS
+    FAIL  difs         between its frames 25.00 to 601.30 us after the ACK; 34 at least
+    FAIL  backoff      9 gaps, in slots after DIFS: [-1, 63]; 0 to 15 at random
+    FAIL  defer        the channel busy with another's frame, its next starts 601.1, 25.1, 25.3, 25.2 us after that; 34 at least
+    FAIL  last symbol  missing in frames of 34 octets at 6 Mb/s, 52 octets at 6 Mb/s, 136 octets at 6 Mb/s, 139 octets at 6 Mb/s
+
+These are the faults that `../wiphy` found with frames made beforehand (../README.md), by one command.  New: a counter
+in `wlan_modulator.vhd` that stops a simulator at the 631st OFDM symbol sent (harmless in hardware; `wiphy_build.py`
+mends its copy).
+
+## A new device
+
+Write a bench like `../wiphy/wiphy_tester_tb.vhd`: `wifi_tester` and the device's radio, an antenna each.  A device whose
+joining is done by software elsewhere gets it from `DeviceHost` with `AccessPoint` or `Client`, over whatever its host
+interface is (`../wiphy/wiphy_live_host.vhd` is one); a device with its own needs none.  `run_tests` does the rest.
+
+## Limits
+
+- No encryption, no QoS or aggregation, no 802.11b rates, no fragments, no power saving; one device at a time.
+- The tester does not hear while it sends.
+- The planted faults show that the tests catch those ten; tester and reference device share their code, so a
+  misreading of the standard common to both would pass.  Intervals and limits are from recollection.
+- One simulation only so far, not federated.

@@ -89,6 +89,10 @@ FIXUPS = {
     "wlan_rx_p.vhd": (replace_n("natural range 1 to 12000 ;", "natural range 1 to 16383 ;", 1), BITS14),
     "wlan_rx_controller.vhd": (replace_n("natural range 0 to 12000 ;", "natural range 0 to 16383 ;", 2), BITS14),
     "wlan_depuncturer.vhd": (replace_n("natural range 0 to 12000 ;", "natural range 0 to 16383 ;", 2), BITS14),
+    # Counts the OFDM symbols sent since reset and is read nowhere.
+    "wlan_modulator.vhd": (drop_line(r"^[ \t]*future\.byt <= current\.byt \+ 1;[ \t]*\r?\n"),
+                           "a count of the symbols sent since reset, used for nothing and declared 0 to 630, stops a "
+                           "simulator at the 631st: no longer counted"),
     "wlan_rx_framer.vhd": (keep_ack_mac,
                            "the acknowledgement's address (ack_mac) is not given a value by the framer's reset "
                            "function and is undefined in simulation by the time it is used: made to hold, as a "
