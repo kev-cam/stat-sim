@@ -431,7 +431,7 @@ def data_tests(s, rep, dut, frame):
     copies, more = [], s.wait(back, 1500)
     while more:
         copies.append(more)
-        more = s.wait(back, 3000)
+        more = s.wait(back, 10500)                        # (a window of 1023 slots, and the frame)
     s.put("set ack 1")
     if copies:
         flags = [bool(c.frame.flags & mac.RETRY) for c in copies]
@@ -445,19 +445,21 @@ def data_tests(s, rep, dut, frame):
     count = 10
     s.send(frame(mac.llc_snap(ETHERTYPE, b"B" + bytes([count]) + bytes(60))), 24)
     waits, last = [], None
-    for _ in range(count):
-        a = s.wait(back, 2500)
+    got = 0
+    while got < count:
+        a = s.wait(lambda r: r.fcs_ok and r.frame.addr2 == dut, 2500)      # (its beacons come in between)
         if a is None:
             break
+        got += back(a)
         if last is not None:
             waits.append(a.start - last)
-        last = a.end + SIFS + airtime(mac.ack_rate(a.rate), 14) if a.answered else None
+        last = a.end if a.frame.addr1[0] & 1 else a.end + SIFS + airtime(mac.ack_rate(a.rate), 14) if a.answered else None
     if len(waits) >= 5:
         rep.add(min(waits) >= DIFS - 0.9, "difs", "between its frames %s after the ACK; 34 at least" % gaps_line(waits))
         slots = sorted(set(int(round((w - DIFS) / SLOT)) for w in waits))
         rep.add(len(slots) >= 3 and max(slots) <= 15 and min(slots) >= 0, "backoff", "%d gaps, in slots after DIFS: %s; 0 to 15 at random" % (len(waits), slots))
     else:
-        rep.add(False, "difs", "%d of %d queued frames heard" % (len(waits) + 1 if last else 0, count))
+        rep.add(False, "difs", "%d of %d queued frames heard" % (got, count))
 
     # deferring: with a frame queued, a long one for somebody else starts right after an ACK.  Several tries: a device
     # may wait long enough by chance

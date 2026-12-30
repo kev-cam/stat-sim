@@ -65,7 +65,7 @@ mends its copy).
 
 Write a bench like `../wiphy/wiphy_tester_tb.vhd`: `wifi_tester` and the device's radio, an antenna each.  A device whose
 joining is done by software elsewhere gets it from `DeviceHost` with `AccessPoint` or `Client`, over whatever its host
-interface is (`../wiphy/wiphy_live_host.vhd` is one); a device with its own needs none.  `run_tests` does the rest.
+interface is (`../wiphy/wiphy_live_host.vhd` is one, `../openwifi/openwifi_station.vhd` another); a device with its own needs none.  `run_tests` does the rest.
 
 ## Limits
 

@@ -76,6 +76,7 @@ entity wiphy_radio is
         adc_q     : out signed(15 downto 0) := (others => '0');
         adc_valid : out std_logic := '0';
         gain_lock : out std_logic := '0';
+        gain_now  : out real := 0.0;             -- the receive gain, dB
         ant       : inout std_logic
     );
 end entity;
@@ -314,6 +315,7 @@ begin
             end if;
 
             gain_lock <= lock_sr(lock_delay - 1);
+            gain_now <= gain;
             lock_sr := '0' & lock_sr(0 to 6);
 
             if RUN_CLOCKS > 0 and clk_n = RUN_CLOCKS - 1 then

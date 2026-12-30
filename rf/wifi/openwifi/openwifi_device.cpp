@@ -10,12 +10,16 @@
 // Time: one call of step() is a sample at 20 MS/s, 50 ns: 5 clocks of 100 MHz for the blocks, 2 of 40 MHz for the converters.
 #include "Vopenwifi_top.h"
 #include "verilated.h"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
 #include <functional>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 double sc_time_stamp() { return 0; }
@@ -396,5 +400,92 @@ int openwifi_done(Device *d, double *meta)
     memcpy(meta, m, sizeof m);
     d->done.pop_front();
     return 1;
+}
+
+// The same from VHDL (openwifi_station.vhd), numbers as reals.  A host's frame has a cookie, which comes back with its end.
+struct Seat {
+    Device *d;
+    int cookie[64]{};
+};
+static std::vector<Seat> seats;
+
+double ow_open(const uint8_t *mac, int64_t len, double mhz)
+{
+    uint8_t me[6]{};
+    for (int i = 0; i < 6 && 2 * i + 1 < len; i++)
+        me[i] = (uint8_t)strtol(std::string((const char *)mac + 2 * i, 2).c_str(), nullptr, 16);
+    // its tables are looked for in the directory it was built in
+    Dl_info so;
+    char here[4096];
+    if (!dladdr((void *)ow_open, &so) || !getcwd(here, sizeof here) || chdir((std::string(so.dli_fname).substr(0, std::string(so.dli_fname).rfind('/')) + "/..").c_str())) {
+        fprintf(stderr, "openwifi_device: Fatal: cannot go to its tables\n");
+        exit(1);
+    }
+    seats.push_back({new Device(me, (int)mhz, 76)});
+    if (chdir(here))
+        exit(1);
+    return seats.size() - 1;
+}
+// buf: rate in Mb/s, cookie, octets, then them, without the FCS
+void ow_send(double h, const double *buf, int64_t)
+{
+    static const int R[8] = {6, 9, 12, 18, 24, 36, 48, 54};
+    Seat &s = seats[(int)h];
+    std::vector<uint8_t> o((size_t)buf[2]);
+    for (size_t i = 0; i < o.size(); i++)
+        o[i] = (uint8_t)buf[3 + i];
+    if (o.size() >= 24 && (o[0] == 0x80 || o[0] == 0xB0)) // mac80211 sets the BSSID when it starts to beacon or to join
+        openwifi_set_bssid(s.d, &o[16]);
+    const int id = s.d->send(o.data(), o.size(), R[(int)buf[0] & 7], !(o.size() > 4 && (o[4] & 1)), 7);
+    if (id >= 0)
+        s.cookie[id] = (int)buf[1];
+}
+// buf in: the sample, I and Q, and the index in the AD9361's gain table; out: the sample sent, I and Q
+void ow_sample(double h, double *buf, int64_t)
+{
+    Device *d = seats[(int)h].d;
+    int16_t i, q;
+    d->d.gpio_status = 0x80 | (int)lround(buf[2]);
+    d->step((int16_t)buf[0], (int16_t)buf[1], &i, &q);
+    buf[0] = i;
+    buf[1] = q;
+}
+// what there is for the host -> buf: 0 nothing; 1 a frame: code of its rate, octets, dBm, them; 2, 3 the end of a frame sent, acknowledged or not: its cookie
+void ow_next(double h, double *buf, int64_t len)
+{
+    Seat &s = seats[(int)h];
+    buf[0] = 0;
+    while (!s.d->received.empty()) {
+        Received f = s.d->received.front();
+        s.d->received.pop_front();
+        if (!f.fcs_ok || f.octets.size() < 14 || (int64_t)f.octets.size() + 4 > len) // (the driver drops it)
+            continue;
+        static const int R[8] = {6, 9, 12, 18, 24, 36, 48, 54};
+        // The verdict is in the last octet's place: put right for who expects an FCS
+        uint32_t c = ~0u;
+        const size_t n = f.octets.size() - 4;
+        for (size_t i = 0; i < n; i++) {
+            c ^= f.octets[i];
+            for (int b = 0; b < 8; b++)
+                c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0);
+        }
+        f.octets[n + 3] = ~c >> 24;
+        buf[0] = 1;
+        for (int i = 0; i < 8; i++)
+            if (R[i] == f.rate)
+                buf[1] = i;
+        buf[2] = f.octets.size();
+        buf[3] = f.rssi_dbm;
+        for (size_t i = 0; i < f.octets.size(); i++)
+            buf[4 + i] = f.octets[i];
+        return;
+    }
+    if (!s.d->done.empty()) {
+        const Done x = s.d->done.front();
+        s.d->done.pop_front();
+        buf[0] = x.acked ? 2 : 3;
+        buf[1] = s.cookie[x.id & 63];
+        buf[2] = 0;
+    }
 }
 }

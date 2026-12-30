@@ -1,9 +1,10 @@
 # openwifi as a second device
 
-[openwifi](https://github.com/open-sdr/openwifi-hw) is an 802.11a/g/n modem and MAC in Verilog, for Xilinx parts.  It is
-to go before the [tester](../tester/README.md) as bladeRF-wiphy did.  So far, compiled with Verilator behind
-stand-ins for the Xilinx parts: **its receiver** and **its transmitter** by themselves, and **the whole**, with the protocol
-logic (`xpu`, `tx_intf`, `rx_intf`) and a stand-in for its Linux driver.  Not yet: the tester, the arena.
+[openwifi](https://github.com/open-sdr/openwifi-hw) is an 802.11a/g/n modem and MAC in Verilog, for Xilinx parts.  It goes
+before the [tester](../tester/README.md) as bladeRF-wiphy did, compiled with Verilator behind stand-ins for the Xilinx
+parts: **its receiver** and **its transmitter** by themselves, **the whole**, with the protocol logic (`xpu`, `tx_intf`,
+`rx_intf`) and a stand-in for its Linux driver, and that **in the arena** with a radio, an antenna and the tester.
+Not yet: openwifi and bladeRF-wiphy on the air together.
 
 openwifi is not part of this repository.  The receiver (github.com/open-sdr/openofdm, branch `dot11zynq`, checked at
 `2bb3ad1`, the revision openwifi-hw `fa6c896` names) is Apache-2.0; the rest of openwifi-hw is AGPL-3.0, or by a
@@ -14,6 +15,9 @@ license from its authors: look into that before giving away anything built with 
     python3 rx_check.py --rx openofdm --work DIR [--delays]            about 50 s; Verilator 5, numpy
     python3 tx_check.py --hw openwifi-hw --rx openofdm --work DIR      about 35 s
     python3 mac_check.py --hw openwifi-hw --rx openofdm --work DIR     about 50 s
+    NB=... python3 openwifi_tester.py --hw openwifi-hw --rx openofdm --work DIR both      about 40 s; make in ../tester first
+
+NB is a build of nvc with the arena, `9797aeaa6` or later: older ones do not connect a radio inside a module to the air.
 
 | file | |
 |---|---|
@@ -27,6 +31,8 @@ license from its authors: look into that before giving away anything built with 
 | `openwifi_device.cpp` | the whole as a device: the driver's registers in its order, DMA, transmit interrupt; samples and frames in and out |
 | `openwifi_device.py` | that from Python, and the air around it |
 | `mac_check.py` | the protocol: what it acknowledges, hands on, sends, repeats, and how it gives way |
+| `openwifi_station.vhd` | openwifi as a station of the arena, behind the AD9361 of `../wiphy/wiphy_radio.vhd` |
+| `openwifi_tester.py`, `openwifi_tester_tb.vhd` | that before the tester, as an access point and as a station |
 
 ## The receiver (2026-12-29)
 
@@ -89,6 +95,26 @@ carrier sense off, a window of 0, ACKs not heard, another address.
 
 The host stand-in is quicker than a real one: 2 us to an interrupt.  Not looked at: 802.11n and aggregation, 5 GHz, queues of different
 priority, CTS to itself, power saving.
+
+## Before the tester (2026-12-30)
+
+10 m away, through the air of the arena; the joining is done by the tester's scripts, on the board it is Linux's.  It is found
+and joined, and finds and joins, at the first try.  As an access point 17 of 19 steps pass, as a station 15 of 17.
+The same two fail in either part, both known from above:
+
+    FAIL  ack rate     6 for 12 (12), 6 for 18 (12), 6 for 24 (24), 6 for 36 (24), 6 for 48 (24), 6 for 54 (24) Mb/s: sent for frame (due)
+    FAIL  backoff      9 gaps, in slots after DIFS: [0]; 0 to 15 at random
+
+The same at 3 and 30 m, and with its reference 20 ppm off either way.
+
+- **ack time passes, 15.8 to 15.9 us, but proves nothing**: the radio model puts a sample on the air 3.2 us after the converter, for
+  reasons of its own, and that happens to be near the 3.4 us openwifi's settings leave for a board.
+- **At 1 m** (-40 dBm) it hears nothing, at 2 m not everything.  The gain control takes three or four steps then, up to 3.2 of the short
+  training's 8 us, and the driver asks for 100 steady samples, 5 us, to take it for a frame; with 90 it is right at 1 m.  How
+  fast the AD9361's fast attack is, is an assumption of our chip model, so this may not be so on the board.
+- **At 60 m** its frames come in at -81 dBm (it sends at -5): 48 Mb/s is lost, and the repeats hold up what is queued
+  behind them.  Linux would go to a slower rate; the scripts do not.  Use the tester within 30 m of it.
+- The level openwifi reports is 3 dB above the true one, from -50 to -80 dBm.
 
 ## Limits of the stand-ins
 
