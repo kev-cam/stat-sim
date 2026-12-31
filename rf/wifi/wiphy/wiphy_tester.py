@@ -44,12 +44,12 @@ class Bench(wiphy_arena.Arena):
 
 
 def run(bench, a, part):
-    d = os.path.join(bench.work, part)
+    d = os.path.join(bench.work, part + ("_wpa2" if a.wpa else ""))
     os.makedirs(d, exist_ok=True)
     bench.generate(d, dict(channel=str(a.channel), metres="%.3f" % a.metres, ppm="%.3f" % a.ppm, RUN_CLOCKS=str(int(a.limit * 40000))))
     hz = wiphy_arena.CHANNEL_HZ(a.channel)
     cmd = bench.nvc + ["-r", "--ieee-warnings=off", "--load=%s,%s" % (os.path.join(bench.nb, "lib", "sv2vhdl", "libarena.so"), LIB), "resolved_" + wiphy_arena.TOP]
-    rep = wt.run_tests(d, cmd, bench.env, part, TESTER, wt.DeviceHost(d, DUT_MAC), hz, a.channel, a.beacon, a.power, a.verbose, a.metres)
+    rep = wt.run_tests(d, cmd, bench.env, part, TESTER, wt.DeviceHost(d, DUT_MAC), hz, a.channel, a.beacon, a.power, a.verbose, a.metres, a.wpa and a.wpa.encode())
     print("    (%s: %.1f ms simulated in %.0f s; %s/tester.log, device.log)" % (part, *rep.took, d))
     return rep.failed
 
@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--channel", type=int, default=6)
     ap.add_argument("--beacon", type=int, default=3, help="beacon interval, units of 1.024 ms (100 is usual, and slow to simulate)")
     ap.add_argument("--limit", type=float, default=200.0, help="ms of simulated time at most")
+    ap.add_argument("--wpa", metavar="PASSPHRASE", help="a WPA2 network with that passphrase, and the tests of it")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()

@@ -55,8 +55,8 @@ class Host(wt.DeviceHost):
         self.seq = self.cookie = self.twice = 0
         self.status, self.last, self.got = {}, {}, []
 
-    def send(self, frame, rate):
-        super().send(frame, rate)
+    def send(self, frame, rate, keys=None):
+        super().send(frame, rate, keys)
         self.given[self.cookie] = mac.Frame(frame)
 
     def wait(self, until):

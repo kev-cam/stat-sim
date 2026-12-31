@@ -19,6 +19,7 @@ yet is anything between the antennas but free space (see [Limits](#limits)).
 |---|---|---|
 | physical layer | `wifi_phy.py` | the 20 MHz OFDM PPDU, 6 to 54 Mb/s: `encode` a PSDU to samples, `decode` samples to a PSDU with rate, length, EVM, carrier offset |
 | MAC frames | `wifi_mac.py` | the frames a test needs (data, ACK, RTS, beacon, probe, authentication, association), the FCS, the intervals of the OFDM PHY, a parser |
+| WPA2 | `wifi_rsn.py`, `rsn_linux.txt` | CCMP, the keys, both ends of the 4-way handshake; a WPA2 exchange recorded from Linux to check it against |
 | build | `wiphy/wiphy_build.py` | compiles a bladeRF-wiphy checkout into nvc libraries, with the stand-ins below and a few changes made to copies of its files |
 | vendor stand-ins | `wiphy/altera_mf_sim.vhd`, `lpm_sim.vhd`, `wlan_pll_sim.vhd` | what the design takes from the FPGA vendor: `scfifo`, `dcfifo`, `lpm_divide`, and the receiver's PLL |
 | bench | `wiphy/wiphy_pair_tb.vhd` | one or two `wlan_top` on a wire, each with a host; injected frames; logs of the wire and of what the hosts are told |
@@ -30,7 +31,7 @@ yet is anything between the antennas but free space (see [Limits](#limits)).
 | arena bench | `wiphy/wiphy_arena_tb.vhd` | up to three stations (modem, host, radio, antenna) and the reference's station, in the arena |
 | arena runner | `wiphy/wiphy_arena.py` | the scenarios in the arena: distances, levels, carrier offsets; one simulation, or one per station |
 
-`python3 wifi_phy.py check` and `python3 wifi_mac.py check` run the two references' own checks
+`python3 wifi_phy.py check`, `python3 wifi_mac.py check` and `python3 wifi_rsn.py check` run the references' own checks
 (every rate through a channel with noise, carrier offset and echoes; the frame formats).
 
 The modem is not part of this repository: <https://github.com/Nuand/bladeRF-wiphy> (GPL-2.0; the

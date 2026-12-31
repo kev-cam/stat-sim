@@ -128,13 +128,14 @@ def ack(ra, duration=0):
     return finish(header(CTRL, ACK, ra, duration=duration))
 
 
-def beacon(bssid, ssid, channel, timestamp_us=0, interval_tu=100, seq=0, rates=OFDM_RATES, capability=None, band="2.4"):
+def beacon(bssid, ssid, channel, timestamp_us=0, interval_tu=100, seq=0, rates=OFDM_RATES, capability=None, band="2.4", more=b""):
+    """more: further elements (wifi_rsn.RSNE)"""
     cap = CAP_ESS | CAP_SHORT_SLOT if capability is None else capability
     body = struct.pack("<QHH", timestamp_us, interval_tu, cap) + element(E_SSID, ssid) + rates_element(rates)
     body += element(E_DS, [channel]) + element(E_TIM, [0, 1, 0, 0])
     if band == "2.4":
         body += element(E_ERP, [0])
-    return finish(header(MGMT, BEACON, BROADCAST, bssid, bssid, seq=seq), body)
+    return finish(header(MGMT, BEACON, BROADCAST, bssid, bssid, seq=seq), body + more)
 
 
 def probe_request(sta, ssid=b"", seq=0, rates=OFDM_RATES):
@@ -142,13 +143,13 @@ def probe_request(sta, ssid=b"", seq=0, rates=OFDM_RATES):
 
 
 def probe_response(bssid, sta, ssid, channel, duration, timestamp_us=0, interval_tu=100, seq=0, rates=OFDM_RATES,
-                   capability=None, band="2.4"):
+                   capability=None, band="2.4", more=b""):
     cap = CAP_ESS | CAP_SHORT_SLOT if capability is None else capability
     body = struct.pack("<QHH", timestamp_us, interval_tu, cap) + element(E_SSID, ssid) + rates_element(rates)
     body += element(E_DS, [channel])
     if band == "2.4":
         body += element(E_ERP, [0])
-    return finish(header(MGMT, PROBE_RESP, sta, bssid, bssid, duration=duration, seq=seq), body)
+    return finish(header(MGMT, PROBE_RESP, sta, bssid, bssid, duration=duration, seq=seq), body + more)
 
 
 def authentication(to, frm, bssid, transaction, duration, status=0, seq=0):
@@ -156,10 +157,10 @@ def authentication(to, frm, bssid, transaction, duration, status=0, seq=0):
     return finish(header(MGMT, AUTH, to, frm, bssid, duration=duration, seq=seq), struct.pack("<HHH", 0, transaction, status))
 
 
-def association_request(bssid, sta, ssid, duration, listen_interval=10, seq=0, rates=OFDM_RATES, capability=None):
+def association_request(bssid, sta, ssid, duration, listen_interval=10, seq=0, rates=OFDM_RATES, capability=None, more=b""):
     cap = CAP_ESS | CAP_SHORT_SLOT if capability is None else capability
     body = struct.pack("<HH", cap, listen_interval) + element(E_SSID, ssid) + rates_element(rates)
-    return finish(header(MGMT, ASSOC_REQ, bssid, sta, bssid, duration=duration, seq=seq), body)
+    return finish(header(MGMT, ASSOC_REQ, bssid, sta, bssid, duration=duration, seq=seq), body + more)
 
 
 def association_response(bssid, sta, aid, duration, status=0, seq=0, rates=OFDM_RATES, capability=None):
@@ -254,7 +255,7 @@ class Frame:
     def __repr__(self):
         def mac(a):
             return ":".join("%02x" % x for x in a) if a else "-"
-        s = "%s%s to %s" % (self.name, "" if self.fcs_ok else " (FCS WRONG)", mac(self.addr1))
+        s = "%s%s%s to %s" % ("protected " if self.type == DATA and self.flags & PROTECTED else "", self.name, "" if self.fcs_ok else " (FCS WRONG)", mac(self.addr1))
         if self.addr2:
             s += " from %s" % mac(self.addr2)
         if self.type != CTRL and self.seq is not None:

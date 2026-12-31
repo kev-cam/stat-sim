@@ -10,6 +10,8 @@ wifi_tester.py -- the mind of the tester in the arena: what it sends, what it ex
   StationHost the reference's own radio with such software: a device that ought to pass
   AccessPoint, Client     such software: enough of either to join, be joined and return what it is sent
   test_access_point, test_client     the tests for a device in either part
+With wpa, a passphrase, the network is one of WPA2: the same tests under encryption, and those of the handshake and the
+keys (../wifi_rsn.py).
 
 It knows nothing of any device; wiphy/wiphy_tester.py puts one in front of it.  Times are microseconds of the
 simulation.  Intervals, rate rules and limits are IEEE 802.11's for OFDM at 2.4 GHz, from recollection like
@@ -30,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import wifi_mac as mac          # noqa: E402
 import wifi_phy as phy          # noqa: E402
+import wifi_rsn as rsn          # noqa: E402
 
 SIFS, SLOT, DIFS = 16.0, 9.0, 34.0
 RATES = mac.OFDM_RATES
@@ -62,7 +65,8 @@ class Rx:
         self.rate, self.dbm, self.cfo, self.evm, self.last = int(t[2]), float(t[3]), float(t[4]), float(t[5]), float(t[6])
         self.fcs_ok, self.answered = t[7] == "1", t[8] == "1"
         self.octets = b"" if t[9] == "-" else bytes.fromhex(t[9])
-        self.frame = mac.Frame(self.octets)
+        self.frame = mac.Frame(self.octets)        # as it is without protection, once the tester has opened it
+        self.sealed = False
 
     def __repr__(self):
         return "%10.2f  hears  %2d Mb/s %r%s [%.1f dBm, EVM %.0f dB, %+.1f kHz%s]" % (
@@ -100,6 +104,7 @@ class Link:
         self.log = open(log, "w")
         self.now = 0.0
         self.thread = self.error = None
+        self.mistakes = ()               # of the software, for the tests of the tests
 
     def run(self, script, *args):
         def body():
@@ -150,6 +155,8 @@ class Station(Link):
         self.ids = self.seq = 0
         self.gaps = []                   # from its frames' ends to their ACKs
         self.flight = 0.0                # there and back through the air, us: taken off the time of an answer
+        self.keys = self.peer = None     # WPA2, once the handshake is over
+        self.numbers, self.wrong, self.opened = {}, [], 0     # the device's packet numbers; what was wrong with its protection
 
     def begin(self):
         self.put("set me " + self.me.hex())
@@ -164,6 +171,8 @@ class Station(Link):
         t = self.step(until)
         if t[0] == "rx":
             r = Rx(t[1:])
+            if self.keys and r.fcs_ok and r.frame.type == mac.DATA and r.frame.addr2 == self.peer:
+                self.open(r)
             self.heard.append(r)
             self.note(r)
             return r
@@ -175,6 +184,37 @@ class Station(Link):
             self.bad.append((float(t[1]), float(t[2])))
             self.note("%10.2f  hears  a preamble at %s dBm, then no SIGNAL" % (float(t[1]), t[2]))
         return None
+
+    def open(self, r):
+        """Takes the protection off a frame of the device, and judges it."""
+        f = r.frame
+        if not f.flags & mac.PROTECTED:
+            if rsn.Message.of(f.body) is None:
+                self.wrong.append("data in the clear")
+            return
+        try:
+            pn, kid = rsn.ccmp_number(r.octets)
+            group = bool(f.addr1[0] & 1)
+            if group and kid not in self.keys.group or not group and kid:
+                raise rsn.Refused("key id %d in a frame to %s" % (kid, "all" if group else "one"))
+            r.frame = mac.Frame(rsn.ccmp_open(self.keys.group[kid][0] if group else self.keys.tk, r.octets))
+        except rsn.Refused as e:
+            self.wrong.append(str(e) + (" in a retry" if f.flags & mac.RETRY else ""))
+            self.note("            not to be opened: %s" % e)
+            return
+        r.sealed = True
+        self.opened += 1
+        last = self.numbers.get((group, kid), (0, None, None))
+        this = pn, f.seq, f.body
+        if f.flags & mac.RETRY and last[1] == f.seq:
+            if this != last:
+                self.wrong.append("a retry encrypted anew")
+        elif pn <= last[0]:
+            self.wrong.append("packet number %d after %d" % (pn, last[0]))
+        self.numbers[group, kid] = this
+
+    def seal(self, frame):
+        return self.keys.seal(frame) if self.keys else frame
 
     def send(self, frame, rate, at=None, ack=True):
         """-> Sent.  at: that time; None: when the rules of the channel allow."""
@@ -243,7 +283,9 @@ class DeviceHost(Link):
         self.status = {}
         self.last, self.twice = {}, 0    # by sender: the number of its last frame; repeats dropped
 
-    def send(self, frame, rate):
+    def send(self, frame, rate, keys=None):
+        if keys:
+            frame = keys.seal(frame)
         self.cookie += 1
         self.note("%10.2f  gives the device %r at %d Mb/s, cookie %d" % (self.now, mac.Frame(frame), rate, self.cookie))
         self.put("host-tx %d %d %s" % (rate, self.cookie, bytes(frame[:-4]).hex()))
@@ -279,6 +321,7 @@ class StationHost(Station):
     def __init__(self, where, me, dbm=0.0, ppm=0.0, fault=None):
         super().__init__(where, me, dbm, os.path.join(where, "device.log"), label="device")
         self.ppm, self.fault, self.begun = ppm, fault, False
+        self.mistakes = (fault,) if fault else ()
 
     def start(self):
         if not self.begun:
@@ -288,12 +331,16 @@ class StationHost(Station):
             if self.fault:
                 self.put("set fault " + self.fault)
 
-    def send(self, frame, rate):
+    def send(self, frame, rate, keys=None):
         self.start()
+
+        def make(again):
+            f = frame if self.fault == "same" else retry(frame, again)
+            return keys.seal(f) if keys else f
         if frame[4] & 1:
-            super().send(frame, rate, ack=False)
+            super().send(make(False), rate, ack=False)
         else:
-            self.persist(lambda again: frame if self.fault == "same" else retry(frame, again), rate, 1 if self.fault == "once" else 4)
+            self.persist(make, rate, 1 if self.fault == "once" else 4)
 
     def wait(self, until):
         self.start()
@@ -309,35 +356,108 @@ def returned(payload):
     return [payload]
 
 
-def AccessPoint(h, interval_tu, channel):
-    """The software of an access point: beacons, answers probes, authenticates and associates anybody, returns data."""
+AGAIN = 3000.0                           # us until an access point repeats a message of the handshake
+
+
+def capability(wpa):
+    return mac.CAP_ESS | mac.CAP_SHORT_SLOT | (mac.CAP_PRIVACY if wpa else 0)
+
+
+class Member:
+    """A station at the access point, and its handshake."""
+
+    def __init__(self, h, addr, wpa, asked):
+        self.ends = self.due = None
+        if wpa:
+            self.ends = rsn.Authenticator(rsn.psk(wpa, SSID), h.me, addr, mac.element(rsn.E_RSN, asked or b""), h.gtk, group_pn=h.group_pn, faults=h.mistakes)
+
+    @property
+    def keys(self):
+        return self.ends.keys if self.ends else None
+
+    @property
+    def ready(self):
+        return self.ends is None or self.ends.keys is not None
+
+
+def opened(h, f, keys, wpa):
+    """A data frame as the software behind the radio sees it, or None: refused"""
+    if not wpa:
+        return f
+    if not f.flags & mac.PROTECTED:
+        if rsn.Message.of(f.body) is not None or "clear" in h.mistakes:
+            return f
+        h.note("            drops it: in the clear")
+        return None
+    try:
+        if keys is None:
+            raise rsn.Refused("no keys yet")
+        return mac.Frame(keys.open(f.octets))
+    except rsn.Refused as e:
+        h.note("            drops it: %s" % e)
+        return None
+
+
+def AccessPoint(h, interval_tu, channel, wpa=None):
+    """The software of an access point: beacons, answers probes, authenticates and associates anybody, returns data;
+    passes on what is for all.  wpa: the passphrase of a WPA2 network."""
     next_beacon = 60.0
-    joined = set()
+    joined = {}
+    more, cap = rsn.RSNE if wpa else b"", capability(wpa)
+    h.gtk, h.group_pn = rsn.Dice(b"group key" + h.me)(16), 0
+
+    def message(who):
+        m = joined[who]
+        h.send(mac.data(who, h.me, h.me, m.ends.message(), nav(6), from_ds=True, seq=h.next_seq()), 6)
+        m.due = h.now + AGAIN
     while True:
         if h.now >= next_beacon:
-            h.send(mac.beacon(h.me, SSID, channel, int(h.now), interval_tu, h.next_seq()), 6)
+            h.send(mac.beacon(h.me, SSID, channel, int(h.now), interval_tu, h.next_seq(), capability=cap, more=more), 6)
             next_beacon += interval_tu * 1024.0
-        got = h.wait(next_beacon) if h.now < next_beacon else None
+        for who, m in joined.items():
+            if m.due is not None and not m.ready and h.now >= m.due:
+                message(who)
+        wake = min([next_beacon] + [m.due for m in joined.values() if m.due is not None and not m.ready])
+        got = h.wait(wake) if h.now < wake else None
         if not got or not got[1].ok or got[1].type == mac.CTRL:
             continue
         rate, f = got
         if f.type == mac.MGMT and f.subtype == mac.PROBE_REQ and f.elements.get(mac.E_SSID) in (b"", SSID):
-            h.send(mac.probe_response(h.me, f.addr2, SSID, channel, nav(6), int(h.now), interval_tu, h.next_seq()), 6)
+            h.send(mac.probe_response(h.me, f.addr2, SSID, channel, nav(6), int(h.now), interval_tu, h.next_seq(), capability=cap, more=more), 6)
         elif f.addr1 != h.me:
             continue
         elif f.type == mac.MGMT and f.subtype == mac.AUTH and f.fixed.get("transaction") == 1:
             h.send(mac.authentication(f.addr2, h.me, h.me, 2, nav(6), 0, h.next_seq()), 6)
         elif f.type == mac.MGMT and f.subtype == mac.ASSOC_REQ:
-            joined.add(f.addr2)
-            h.send(mac.association_response(h.me, f.addr2, 1, nav(6), 0, h.next_seq()), 6)
+            joined[f.addr2] = Member(h, f.addr2, wpa, f.elements.get(rsn.E_RSN))
+            h.send(mac.association_response(h.me, f.addr2, 1, nav(6), 0, h.next_seq(), capability=cap), 6)
+            if wpa:
+                message(f.addr2)
         elif f.type == mac.DATA and f.subtype == mac.DATA_DATA and f.addr2 in joined:
-            for p in returned(f.body):
-                h.send(mac.data(f.addr2, h.me, h.me, p, nav(rate), from_ds=True, seq=h.next_seq()), rate)
+            m = joined[f.addr2]
+            f = opened(h, f, m.keys, wpa)
+            if f is None:
+                continue
+            if wpa and rsn.Message.of(f.body) is not None:
+                try:
+                    if m.ends.take(f.body):
+                        message(f.addr2)
+                except rsn.Refused as e:
+                    h.note("            refuses it: %s" % e)
+            elif not m.ready and "clear" not in h.mistakes:
+                continue
+            elif f.addr3 == mac.BROADCAST:
+                h.send(mac.data(mac.BROADCAST, f.addr2, h.me, f.body, 0, from_ds=True, seq=h.next_seq()), 6, m.keys)
+            else:
+                for p in returned(f.body):
+                    h.send(mac.data(f.addr2, h.me, h.me, p, nav(rate), from_ds=True, seq=h.next_seq()), rate, m.keys)
 
 
-def Client(h, then=None):
+def Client(h, then=None, wpa=None):
     """The software of a station: finds the network, joins, returns data; or goes on with then(h, bssid)."""
     bssid, state, again = None, "scan", 0.0
+    ends = None
+    more, cap = rsn.RSNE if wpa else b"", capability(wpa)
     while True:
         got = h.wait(again if state in ("probe", "auth", "assoc") else h.now + 1e5)
         if got is None:
@@ -346,7 +466,7 @@ def Client(h, then=None):
             elif state == "auth":
                 h.send(mac.authentication(bssid, h.me, bssid, 1, nav(6), 0, h.next_seq()), 6)
             elif state == "assoc":
-                h.send(mac.association_request(bssid, h.me, SSID, nav(6), seq=h.next_seq()), 6)
+                h.send(mac.association_request(bssid, h.me, SSID, nav(6), seq=h.next_seq(), capability=cap, more=more), 6)
             again = h.now + 1500.0
             continue
         rate, f = got
@@ -354,7 +474,9 @@ def Client(h, then=None):
             continue
         if state == "scan" and f.type == mac.MGMT and f.subtype == mac.BEACON and f.elements.get(mac.E_SSID) == SSID:
             bssid, state, again = f.addr3, "probe", h.now + 1.0
-        elif f.addr1 != h.me:
+            if wpa:
+                ends = rsn.Supplicant(rsn.psk(wpa, SSID), h.me, bssid, mac.element(rsn.E_RSN, f.elements.get(rsn.E_RSN, b"")), faults=h.mistakes)
+        elif f.addr1 != h.me and not (state == "joined" and f.addr1 == mac.BROADCAST and f.type == mac.DATA and f.addr2 == bssid):
             continue
         elif state == "probe" and f.type == mac.MGMT and f.subtype == mac.PROBE_RESP:
             state, again = "auth", h.now + 60.0
@@ -365,8 +487,21 @@ def Client(h, then=None):
             if then:
                 return then(h, bssid)
         elif state == "joined" and f.type == mac.DATA and f.subtype == mac.DATA_DATA:
-            for p in returned(f.body):
-                h.send(mac.data(bssid, h.me, bssid, p, nav(rate), to_ds=True, seq=h.next_seq()), rate)
+            f = opened(h, f, ends and ends.keys, wpa)
+            if f is None:
+                continue
+            if wpa and rsn.Message.of(f.body) is not None:
+                try:
+                    p = ends.take(f.body)
+                    if p:                                 # (in the clear: the access point has not put the keys in place yet)
+                        h.send(mac.data(bssid, h.me, bssid, p, nav(6), to_ds=True, seq=h.next_seq()), 6)
+                except rsn.Refused as e:
+                    h.note("            refuses it: %s" % e)
+            elif ends and not ends.keys and "clear" not in h.mistakes:
+                continue
+            else:
+                for p in returned(f.body):
+                    h.send(mac.data(bssid, h.me, bssid, p, nav(rate), to_ds=True, seq=h.next_seq()), rate, ends and ends.keys)
 
 
 # ---------------------------------------------------------------------------------------------- the tests
@@ -521,7 +656,7 @@ def acknowledgement(s, rep, dut, frame):
         for _ in range(tries):
             f = mac.data(dut, s.me, plain.addr3, payload(0, 60), nav(24) if policy == mac.NORMAL_ACK else 0, to_ds=bool(plain.flags & mac.TO_DS),
                          from_ds=bool(plain.flags & mac.FROM_DS), seq=s.next_seq(), tid=mac.VOICE_TID, policy=policy)
-            out.append(s.send(f, 24).gap)            # (it listens for an ACK, wanted or not)
+            out.append(s.send(s.seal(f), 24).gap)            # (it listens for an ACK, wanted or not)
             s.sleep(60)
         return out
     asked = got(mac.NORMAL_ACK)
@@ -540,8 +675,180 @@ def carrier(s, rep, dut, hz):
         rep.add(max(map(abs, c)) <= 25, "carrier", "%+.1f to %+.1f ppm; 25 at most at 2.4 GHz" % (min(c), max(c)))
 
 
-def test_access_point(s, rep, dut, hz):
+
+# ------------------------------------------------------------------------------------------------ the tests of WPA2
+def says_wpa2(f):
+    """What a frame's RSN element says -> right?, words"""
+    e = f.elements.get(rsn.E_RSN)
+    if e is None:
+        return False, "no RSN element"
+    try:
+        version, group, pair, akm, _ = rsn.rsne_of(e)
+    except rsn.Refused as x:
+        return False, str(x)
+    private = bool(f.fixed.get("capability", 0) & mac.CAP_PRIVACY)
+    ok = version == 1 and rsn.CCMP in pair and rsn.AKM_PSK in akm
+    return ok and private, "%s%s" % ("CCMP with a preshared key" if ok else "version %d, group %s, pairwise %s, keys %s" % (
+        version, group.hex(), ",".join(x.hex() for x in pair), ",".join(x.hex() for x in akm)), "" if private else ", but no Privacy bit")
+
+
+def hear(s, dut, number, within):
+    """The next message of the handshake with that number -> its body, or None"""
+    def want(r):
+        try:
+            m = rsn.Message.of(r.frame.body) if r.fcs_ok and r.frame.type == mac.DATA and r.frame.addr2 == dut and r.frame.addr1 == s.me else None
+        except rsn.Refused:
+            return False
+        return m is not None and m.number == number
+    r = s.wait(want, within)
+    return r and r.frame.body
+
+
+def tell(s, dut, body, to_ds):
+    seq = s.next_seq()
+    f = mac.data(dut, s.me, dut if to_ds else s.me, body, nav(6), to_ds=to_ds, from_ds=not to_ds, seq=seq)
+    return s.persist(lambda again: retry(f, again), 6)[0]
+
+
+def shake_station(s, rep, dut, wpa, ap_rsne):
+    """The tester joins with the handshake -> done?"""
+    me = rsn.Supplicant(rsn.psk(wpa, SSID), s.me, dut, ap_rsne)
+    stranger = rsn.Supplicant(rsn.psk(b"not the passphrase", SSID), s.me, dut, ap_rsne)
+    first = hear(s, dut, 1, 10000)
+    if not first:
+        return rep.add(False, "handshake", "message 1 does not come")
+    tell(s, dut, stranger.take(first), True)
+    third = hear(s, dut, 3, 1500)
+    rep.add(third is None, "passphrase", "an answer made with a wrong one is %s" % ("not taken" if third is None else "taken"))
+    first = hear(s, dut, 1, 10000)
+    if not first:
+        return rep.add(False, "handshake", "message 1 does not come again")
+    try:
+        tell(s, dut, me.take(first), True)
+        third = hear(s, dut, 3, 10000)
+        if not third:
+            return rep.add(False, "handshake", "message 3 does not come")
+        me.take(third)                                    # and the fourth is not sent
+        again = hear(s, dut, 3, 10000)
+        if not again:
+            return rep.add(False, "handshake", "message 3 does not come again when the fourth is missing")
+        tell(s, dut, me.take(again), True)
+    except rsn.Refused as e:
+        return rep.add(False, "handshake", str(e))
+    s.keys, s.peer = me.keys, dut
+    s.sleep(200)
+    return rep.add(True, "handshake", "four messages, the third again when the fourth did not come")
+
+
+def shake_access_point(s, rep, dut, wpa, rsne):
+    """The tester is the access point -> its end of the handshake, or None"""
+    me = rsn.Authenticator(rsn.psk(wpa, SSID), s.me, dut, rsne, rsn.Dice(b"group key" + s.me)(16))
+    try:
+        for _ in range(3):
+            tell(s, dut, me.message(), False)
+            second = hear(s, dut, 2, 4000)
+            if second:
+                break
+        else:
+            rep.add(False, "handshake", "message 2 does not come")
+            return None
+        me.take(second)
+        kck, bad = me.k[0], None
+        me.k = (bytes(16),) + me.k[1:]                    # one that does not know the passphrase
+        bad = me.message()
+        me.k = (kck,) + me.k[1:]
+        tell(s, dut, bad, False)
+        fourth = hear(s, dut, 4, 1500)
+        rep.add(fourth is None, "passphrase", "a message 3 with a wrong MIC is %s" % ("not taken" if fourth is None else "taken"))
+        for _ in range(3):
+            tell(s, dut, me.message(), False)
+            fourth = hear(s, dut, 4, 4000)
+            if fourth:
+                break
+        else:
+            rep.add(False, "handshake", "message 4 does not come")
+            return None
+        me.take(fourth)
+    except rsn.Refused as e:
+        rep.add(False, "handshake", str(e))
+        return None
+    s.keys, s.peer = me.keys, dut
+    rep.add(True, "handshake", "four messages")
+    s.sleep(100)
+    return me
+
+
+def protection(s, rep, dut, to_ds, ends):
+    """What a device does with frames that it must not take, and with those for all; its own packet numbers over the run."""
+    back = is_frame(mac.DATA, mac.DATA_DATA, dut)
+    n = 200
+    acks = False                                          # does it acknowledge data at all?  (if not, that is said elsewhere)
+
+    def plain(again=False, everybody=False):
+        nonlocal n
+        n += 1
+        p = payload(n, 60)
+        to = mac.BROADCAST if everybody else dut
+        return p, mac.data(to, s.me, dut if to_ds else s.me, p, 0 if everybody and not to_ds else nav(12), to_ds=to_ds, from_ds=not to_ds, seq=s.next_seq(), retry=again)
+
+    def comes_back(p, f, ack=True):
+        nonlocal acks
+        acks |= s.send(f, 12, ack=ack).gap is not None
+        return s.wait(lambda r: back(r) and r.frame.body == p, 2500)
+
+    def renumbered(f):
+        """The same under another sequence number: the MIC still holds."""
+        h = bytearray(f[:-4])
+        h[22:24] = struct.pack("<H", s.next_seq() << 4)
+        return mac.finish(bytes(h))
+    p, f = plain(True)
+    r = comes_back(p, s.seal(f))
+    rep.add(r is not None, "retry bit", "a frame first heard as a retry is %s" % ("opened" if r else "not opened"))
+    p, f = plain()
+    f = s.seal(f)
+    first, second = comes_back(p, f), comes_back(p, renumbered(f))
+    rep.add(first is not None and second is None, "replay", "a recorded frame sent again under a new sequence number is %s" % (
+        "taken" if second else "not taken" if first else "not taken, nor was the first"))
+    p, f = plain()
+    f = bytearray(s.seal(f)[:-4])
+    f[45] ^= 1                                            # in the payload, behind LLC: it would come back changed
+    s.send(mac.finish(bytes(f)), 12)
+    r = s.wait(back, 2500)
+    rep.add(r is None, "changed", "a frame changed on the way, its FCS right, is %s" % ("taken" if r else "not taken"))
+    p = payload(n + 100, 1500)                            # the longest packet of a usual network, and 16 octets on top of it
+    f = s.seal(mac.data(dut, s.me, dut if to_ds else s.me, p, nav(24), to_ds=to_ds, from_ds=not to_ds, seq=s.next_seq()))
+    e = s.send(f, 24)
+    r = s.wait(lambda r: back(r) and r.frame.body == p, 4000)
+    rep.add(r is not None and (e.gap is not None or not acks), "full size", "a packet of 1500 octets, a frame of %d: %s, %s" % (
+        len(f), "ACK" if e.gap is not None else "no ACK", "comes back" if r else "does not come back"))
+    p, f = plain()
+    r = comes_back(p, f)
+    rep.add(r is None, "clear", "a frame without protection is %s" % ("taken" if r else "not taken"))
+    p, f = plain(everybody=True)
+    r = comes_back(p, s.seal(f), ack=to_ds)
+    if to_ds:
+        rep.add(r is not None and r.sealed and r.frame.addr1 == mac.BROADCAST, "group key", "a broadcast is %s" % ("passed on under it" if r and r.sealed else "not passed on"))
+    else:
+        rep.add(r is not None, "group key", "a broadcast under it is %s" % ("taken" if r else "not taken"))
+        # the third message again, as when the fourth was lost: the keys it brings are in use, their numbers must go on
+        ends.state = 3
+        tell(s, dut, ends.message(), False)
+        fourth = hear(s, dut, 4, 4000)
+        had = len(s.wrong)
+        p, f = plain()
+        r = comes_back(p, s.seal(f))
+        rep.add(r is not None and len(s.wrong) == had, "message 3", "again, late: %s; data after it %s" % ("answered" if fourth else "no answer", "come back" if r and len(s.wrong) == had else "come back, " + s.wrong[-1] if r else "do not come back"))
+    p, f = plain()
+    r = comes_back(p, s.seal(f))
+    rep.add(r is not None, "still there", "after all that a good frame %s" % ("comes back" if r else "does not come back"))
+    kinds = sorted(set(w.split(" after ")[0].rstrip("0123456789 ") if w.startswith("packet number") else w for w in s.wrong))
+    rep.add(not s.wrong and s.opened > 0, "its frames", "%d protected, each opens, numbers rise, a retry is the same frame" % s.opened if not s.wrong else "%d opened, %d wrong: %s" % (
+        s.opened, len(s.wrong), "; ".join(kinds)))
+
+
+def test_access_point(s, rep, dut, hz, wpa=None):
     """The device is an access point; the tester joins it as a station."""
+    more, cap = rsn.RSNE if wpa else b"", capability(wpa)
     s.begin()
     beacons = []
     while len(beacons) < 3:
@@ -559,24 +866,35 @@ def test_access_point(s, rep, dut, hz):
     q = s.send(mac.probe_request(s.me, SSID, s.next_seq()), 6, ack=False)
     r = s.wait(is_frame(mac.MGMT, mac.PROBE_RESP, dut, s.me), 3000)
     rep.add(r is not None, "probe", "no answer" if r is None else "answered %.0f us after the request" % (r.start - q.end))
+    if wpa:
+        good, words = says_wpa2(f)
+        if r is not None and good:
+            good, words = says_wpa2(r.frame)
+            words = "beacon and probe response: " + words if good else "probe response: " + words
+        rep.add(good, "wpa2", words)
     seq = s.next_seq()
     a, tries = s.persist(lambda again: retry(mac.authentication(dut, s.me, dut, 1, nav(6), 0, seq), again), 6)
     r = s.wait(is_frame(mac.MGMT, mac.AUTH, dut, s.me), 3000)
     rep.add(a.gap is not None and r is not None and r.frame.fixed.get("status") == 0, "authenticate",
             "%s; %s" % ("no ACK" if a.gap is None else "ACK (try %d)" % tries, "no answer" if r is None else "status %s" % r.frame.fixed.get("status")))
     seq2 = s.next_seq()
-    a, tries = s.persist(lambda again: retry(mac.association_request(dut, s.me, SSID, nav(6), seq=seq2), again), 6)
+    a, tries = s.persist(lambda again: retry(mac.association_request(dut, s.me, SSID, nav(6), seq=seq2, capability=cap, more=more), again), 6)
     r = s.wait(is_frame(mac.MGMT, mac.ASSOC_RESP, dut, s.me), 3000)
     if not rep.add(a.gap is not None and r is not None and r.frame.fixed.get("status") == 0, "associate",
                    "%s; %s" % ("no ACK" if a.gap is None else "ACK (try %d)" % tries, "no answer" if r is None else "status %s, id %d" % (
                        r.frame.fixed.get("status"), r.frame.fixed.get("aid", 0) & 0x3FFF))):
         return
-    data_tests(s, rep, dut, lambda p, to=dut: mac.data(to, s.me, to, p, nav(24), to_ds=True, seq=s.next_seq()))
+    if wpa and not shake_station(s, rep, dut, wpa, mac.element(rsn.E_RSN, f.elements.get(rsn.E_RSN, b""))):
+        return
+    data_tests(s, rep, dut, lambda p, to=dut: s.seal(mac.data(to, s.me, to, p, nav(24), to_ds=True, seq=s.next_seq())))
+    if wpa:
+        protection(s, rep, dut, True, None)
     carrier(s, rep, dut, hz)
 
 
-def test_client(s, rep, dut, hz, channel, interval_tu):
+def test_client(s, rep, dut, hz, channel, interval_tu, wpa=None):
     """The device is a station; the tester is the access point it joins."""
+    more, cap, asks = rsn.RSNE if wpa else b"", capability(wpa), None
     s.begin()
     me = s.me
     asked, state = [], "beacon"
@@ -584,7 +902,7 @@ def test_client(s, rep, dut, hz, channel, interval_tu):
     acks = {}
     while state != "joined" and s.now < end:
         if s.now >= next_beacon:
-            s.send(mac.beacon(me, SSID, channel, int(s.now), interval_tu, s.next_seq()), 6, ack=False)
+            s.send(mac.beacon(me, SSID, channel, int(s.now), interval_tu, s.next_seq(), capability=cap, more=more), 6, ack=False)
             next_beacon += interval_tu * 1024.0
             continue
         r = s.wait(lambda r: r.fcs_ok and r.frame.addr2 == dut and r.frame.type == mac.MGMT, next_beacon - s.now)
@@ -594,13 +912,13 @@ def test_client(s, rep, dut, hz, channel, interval_tu):
         if f.subtype == mac.PROBE_REQ:
             what = "probe"
             seq = s.next_seq()
-            reply = mac.probe_response(me, dut, SSID, channel, nav(6), int(s.now), interval_tu, seq)
+            reply = mac.probe_response(me, dut, SSID, channel, nav(6), int(s.now), interval_tu, seq, capability=cap, more=more)
         elif f.subtype == mac.AUTH:
             what = "authenticate"
             reply = mac.authentication(dut, me, me, 2, nav(6), 0, s.next_seq())
         elif f.subtype == mac.ASSOC_REQ:
-            what = "associate"
-            reply = mac.association_response(me, dut, 1, nav(6), 0, s.next_seq())
+            what, asks = "associate", f
+            reply = mac.association_response(me, dut, 1, nav(6), 0, s.next_seq(), capability=cap)
         if reply is None:
             continue
         asked.append(what)
@@ -617,7 +935,15 @@ def test_client(s, rep, dut, hz, channel, interval_tu):
     if state != "joined":
         return
     s.sleep(100)
-    data_tests(s, rep, dut, lambda p, to=dut: mac.data(to, me, me, p, nav(24), from_ds=True, seq=s.next_seq()))
+    if wpa:
+        if not rep.add(*(lambda ok, words: (ok, "wpa2", "association request: " + words))(*says_wpa2(asks))):
+            return
+        ends = shake_access_point(s, rep, dut, wpa, mac.element(rsn.E_RSN, asks.elements[rsn.E_RSN]))
+        if not ends:
+            return
+    data_tests(s, rep, dut, lambda p, to=dut: s.seal(mac.data(to, me, me, p, nav(24), from_ds=True, seq=s.next_seq())))
+    if wpa:
+        protection(s, rep, dut, False, ends)
     carrier(s, rep, dut, hz)
 
 
@@ -630,18 +956,18 @@ def retry(frame, again):
     return bytes(f) + mac.fcs(f)
 
 
-def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0, verbose=False, metres=0.0):
+def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0, verbose=False, metres=0.0, wpa=None):
     """Runs the simulation `cmd` in d with the tester's script and the device's beside it.  device: a DeviceHost or
-    StationHost.  -> the Report; `took`: simulated ms and seconds"""
+    StationHost.  wpa: a passphrase, for a WPA2 network.  -> the Report; `took`: simulated ms and seconds"""
     rep = Report()
     s = Station(d, me, power, verbose=verbose)
     s.flight = 2 * metres / 299.792458
     if part == "ap":
-        device.run(AccessPoint, beacon, channel)
-        s.run(test_access_point, rep, device.me, hz)
+        device.run(AccessPoint, beacon, channel, wpa)
+        s.run(test_access_point, rep, device.me, hz, wpa)
     else:
-        device.run(Client)
-        s.run(test_client, rep, device.me, hz, channel, beacon)
+        device.run(Client, None, wpa)
+        s.run(test_client, rep, device.me, hz, channel, beacon, wpa)
     t0 = time.time()
     r = subprocess.run(cmd, cwd=d, env=dict(env, WIFI_TESTER_DIR=d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     with open(os.path.join(d, "nvc.log"), "w") as f:

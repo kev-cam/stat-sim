@@ -109,6 +109,10 @@ The same three fail in either part, the first two known from above, the third si
 
 The same at 3 and 30 m, and with its reference 20 ppm off either way.
 
+On a WPA2 network (`--wpa`, 2026-12-31) it is the same three and no other, in either part.  Neither its FPGA nor its driver
+knows of keys: Linux does all of it, here the tester's scripts.  Its radio passes 1552 octets, a full packet under CCMP, both ways,
+acknowledges what is protected as anything else, and its retries still open.
+
 - **ack time passes, 15.8 to 15.9 us, but proves nothing**: the radio model puts a sample on the air 3.2 us after the converter, for
   reasons of its own, and that happens to be near the 3.4 us openwifi's settings leave for a board.
 - **At 1 m** (-40 dBm) it hears nothing, at 2 m not everything.  The gain control takes three or four steps then, up to 3.2 of the short

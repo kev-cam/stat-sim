@@ -7,7 +7,7 @@ Needs an nvc at 322dbb5e3 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg
 
     make                                             libwifi_station.so (g++, FFTW)
     python3 station_check.py                         its radio by itself, against ../wifi_phy.py
-    NB=... python3 selftest.py --work DIR            a device that ought to pass, then with eleven faults, one at a time
+    NB=... python3 selftest.py --work DIR            a device that ought to pass, then with 11 faults, one at a time; on WPA2 again, with 10
     NB=... WIPHY_SRC=... WIPHY_HOST_PKG=... \
         python3 ../wiphy/wiphy_tester.py --work DIR ap|client|both      bladeRF-wiphy (about 7 minutes a part)
 
@@ -36,6 +36,25 @@ is the same every time.  `tester.log` in the run's directory has every frame.
 
 The three on QoS are for any device that acknowledges QoS data; one that does not gets a note and no verdict.
 
+With `--wpa PASSPHRASE` the network is one of WPA2 (CCMP, preshared key; [`../wifi_rsn.py`](../wifi_rsn.py)): all of the above under
+encryption, and
+
+| step | what is asked |
+|---|---|
+| wpa2 | the RSN element: CCMP, preshared key, the Privacy bit |
+| passphrase | an answer made with a wrong one, or a message 3 with a wrong MIC, is not taken |
+| handshake | the four messages; the third again when the fourth does not come |
+| retry bit | a frame first heard as a retry opens: the Retry bit does not count in the MIC |
+| replay, changed, clear | a recorded frame, one changed on the way, one without protection: acknowledged by the radio, but not taken |
+| full size | a packet of 1500 octets, 1552 on the air, there and back |
+| group key | a broadcast under it |
+| message 3 | (stations) again, late: the packet numbers must go on (the KRACK attack) |
+| its frames | every protected frame opens, packet numbers rise, a retry is the same frame |
+
+bladeRF-wiphy and openwifi leave all of WPA2 to Linux, and here that is our stand-in (`AccessPoint`, `Client`).  Of a
+device like that these steps show that its radio passes protected frames unharmed; that keys are handled as they should be
+they show of our software only, not of Linux's.
+
 Use it within some 60 m at 0 dBm: further off the link itself loses the fast rates, and the tests say so as failures.
 
 ## What it finds in bladeRF-wiphy
@@ -62,7 +81,8 @@ As a station (9 other steps pass):
     FAIL  defer        the channel busy with another's frame, its next starts 601.1, 25.1, 25.3, 25.2 us after that; 34 at least
     FAIL  last symbol  missing in frames of 34 octets at 6 Mb/s, 52 octets at 6 Mb/s, 136 octets at 6 Mb/s, 139 octets at 6 Mb/s
 
-These are the faults that `../wiphy` found with frames made beforehand (../README.md), by one command.  New: a counter
+These are the faults that `../wiphy` found with frames made beforehand (../README.md), by one command.  On a WPA2 network (`--wpa`, 2026-12-31) both
+parts join and pass the steps on the keys; nothing else fails than without.  New: a counter
 in `wlan_modulator.vhd` that stops a simulator at the 631st OFDM symbol sent (harmless in hardware; `wiphy_build.py`
 mends its copy).
 
@@ -76,10 +96,12 @@ interface is (`../wiphy/wiphy_live_host.vhd` is one, `../openwifi/openwifi_stati
 
 - The station has the four access classes of QoS (`set classes 1`, tried in [`share`](../share/README.md)); the tests of a
   single device ask only for the ACKs.  Nobody announces QoS on joining (no WMM elements).
-- No encryption or aggregation, no 802.11b rates, no fragments, no power saving; one device at a time.
+- WPA2 with a passphrase only: no 802.1X, WPA3, protected management frames or change of the group key.
+- No aggregation, no 802.11b rates, no fragments, no power saving; one device at a time.
 - The tester does not hear while it sends.
-- The planted faults show that the tests catch those ten; tester and reference device share their code, so a
-  misreading of the standard common to both would pass.  Intervals and limits are from recollection.
+- The planted faults show that the tests catch those; tester and reference device share their code, so a
+  misreading of the standard common to both would pass.  Intervals and limits are from recollection.  The WPA2 part is held against others: the vectors of the
+  standard, and a network of hostapd and wpa_supplicant on Linux, recorded (`python3 ../wifi_rsn.py check`).
 - The tests run in one simulation; federated runs are in `../share`.
 - `set sharing 1` gives the station the rules for a channel with others on it (window, EIFS, reservations); the tests here
   leave it off.  Several stations at once: [`../share`](../share/README.md).

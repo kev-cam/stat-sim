@@ -73,8 +73,8 @@ moment they came to the end of their ACK.
     NB=... python3 share.py --work DIR 2vo 3be+3bk 2+2vo 2all                 the reference against the rules
     NB=... python3 share.py --hw ... --rx ... --work DIR openwifi:bk+2vo@1000 bk+2vo@1000
 
-A station with classes has a queue, a window and a count of slots for each, with the standard's defaults for a station,
-from recollection:
+A station with classes has a queue, a window and a count of slots for each, with the standard's defaults
+(IEEE Std 802.11-2012, Table 8-105):
 
 | | AIFSN: after 16 us, slots | window | may keep the channel |
 |---|---|---|---|
