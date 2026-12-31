@@ -63,7 +63,8 @@ runs below are of commit `8623814`, 2024-04-14).  Its host interface's types are
 - An nvc build (`--nvc-build` or `NB`) at 6843f9926 or later, where its regression tests
   `selfinst1` to `selfinst4` pass.  The design's FFT is an architecture that instantiates another
   architecture of its own entity, with expressions for actuals; nvc before that evaluated them
-  against the wrong port and the transmitter's data symbols came out as zeros.
+  against the wrong port and the transmitter's data symbols came out as zeros.  `8100176d8` or later is
+  better: nvc before that may hang while it elaborates a bench.
 - A bladeRF-wiphy checkout (`--src` or `WIPHY_SRC`) and `fifo_readwrite_p.vhd` (`--host-pkg` or
   `WIPHY_HOST_PKG`).
 - Python 3 with numpy.

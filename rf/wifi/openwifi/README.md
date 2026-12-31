@@ -17,7 +17,7 @@ license from its authors: look into that before giving away anything built with 
     python3 mac_check.py --hw openwifi-hw --rx openofdm --work DIR     about 50 s
     NB=... python3 openwifi_tester.py --hw openwifi-hw --rx openofdm --work DIR both      about 40 s; make in ../tester first
 
-NB is a build of nvc with the arena, `9797aeaa6` or later: older ones do not connect a radio inside a module to the air.
+NB is a build of nvc with the arena, `8100176d8` or later: older ones may hang while they elaborate a bench, and those before `9797aeaa6` do not connect a radio inside a module to the air.
 
 | file | |
 |---|---|
