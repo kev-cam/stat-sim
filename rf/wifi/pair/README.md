@@ -34,8 +34,8 @@ Faults that each has, seen here, and that the other puts up with:
 
 ## Limits
 
-- One run each, free space, nobody else on the channel.  The queues went out while the other side had little to send: how the two
-  share a full channel has not been tried.
+- One run each, free space, nobody else on the channel.  The queues went out while the other side had little to send: how they
+  share a full channel is in [`../share`](../share/README.md).
 - An ACK time at the antenna has the radio models' delay in it, 3.2 us: `../openwifi/README.md` on why openwifi's is not proven.
 - The scripts do not change the rate when frames are lost, as Linux would; it would not help here.
 - No encryption, aggregation or 802.11b.

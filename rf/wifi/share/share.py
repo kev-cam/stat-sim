@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+# Part of stat-sim. PolyForm Noncommercial License 1.0.0; commercial use needs a separate license (see LICENSE, COMMERCIAL.md).
+"""
+share.py -- a full channel: stations that always have a frame to send, all to one access point, and who gets how much.
+
+    share.py [--hw DIR --rx DIR] [--src DIR --host-pkg FILE] --work DIR [--nvc-build DIR] MIX [MIX ...]
+
+A MIX is the stations of a run: a number of the reference's and the devices, as 5, 4+openwifi, 4+wiphy, 3+openwifi+wiphy.
+"greedy" is one of the reference's that draws no slots and is right in all else: what that alone does to the others.
+The access point is the tester's station too, in the middle of a circle on which the others stand.  Nobody joins: the
+frames are sent as they would be after that, all of one length and rate.  The runs of one call go at the same time.
+
+Every transmission is known from its sender (the reference's report, the words at a device's DAC), so a collision is an
+overlap, not a guess; and for each it is known whether the later one began in the same slot, which the rules allow, or
+into a channel that had been busy for longer than it takes to hear that.  A run with the reference's stations only is
+held against a model of the rules by themselves (class Rules), which shares no code with the stations.
+"""
+import argparse
+import os
+import random
+import statistics
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WIFI = os.path.dirname(HERE)
+RF = os.path.dirname(WIFI)
+TESTER_DIR, OPENWIFI, WIPHY = (os.path.join(WIFI, x) for x in ("tester", "openwifi", "wiphy"))
+sys.path[:0] = [HERE, WIFI, TESTER_DIR, OPENWIFI, WIPHY]
+import wifi_mac as mac          # noqa: E402
+import wifi_tester as wt        # noqa: E402
+
+STATION = os.path.join(TESTER_DIR, "libwifi_station.so")
+AP = bytes.fromhex("0200000000ff")
+DEVICES = {"openwifi": bytes.fromhex("020000000001"), "wiphy": bytes.fromhex("70b3d57d8001")}      # (wiphy's is fixed in its hardware)
+SHOWN = {"openwifi": "openwifi", "wiphy": "bladeRF-wiphy"}
+RADIO = 3.2                              # us from a device's DAC to the air (wiphy_radio.vhd gathers 64 samples)
+CCA = 4.0                                # us in which a busy channel is to be noticed
+TRIES = 7
+WARM = 2000.0                            # us left out at the start
+
+
+# ---------------------------------------------------------------------------------------------- the rules by themselves
+class Rules:
+    """n stations that hear each other and always have a frame; slots are counted as the reference does it."""
+
+    def __init__(self, n, data, ack):
+        self.n, self.data, self.ack = n, data, ack
+
+    def run(self, us, dice):
+        """-> frames delivered, sends, sends that collided, of each station"""
+        good, sends, hits = [0] * self.n, [0] * self.n, [0] * self.n
+        cw, tries = [15] * self.n, [0] * self.n
+        slots = [dice.randint(0, 15) for _ in range(self.n)]
+        base = [wt.DIFS] * self.n
+        while True:
+            at = [b + wt.SLOT * s for b, s in zip(base, slots)]
+            first = min(at)
+            if first > us:
+                return good, sends, hits
+            who = [k for k in range(self.n) if at[k] < first + 1.0]        # a microsecond to hear another begin
+            end = max(at[k] for k in who) + self.data
+            for k in range(self.n):
+                if k not in who:
+                    slots[k] -= max(0, int((first + 0.5 - base[k]) / wt.SLOT))
+            for k in who:
+                sends[k] += 1
+            if len(who) == 1:
+                k = who[0]
+                good[k] += 1
+                cw[k], tries[k], slots[k] = 15, 0, dice.randint(0, 15)
+                base = [end + wt.SIFS + self.ack + wt.DIFS] * self.n
+                continue
+            for k in range(self.n):                                     # the others heard a broken frame: EIFS
+                base[k] = end + wt.SIFS + wt.airtime(6, 14) + wt.DIFS
+            for k in who:
+                hits[k] += 1
+                tries[k] += 1
+                cw[k] = min(2 * cw[k] + 1, 1023)
+                if tries[k] == TRIES:
+                    cw[k], tries[k] = 15, 0
+                slots[k] = dice.randint(0, cw[k])
+                base[k] = max(at[k] + self.data + 45.0, end + wt.DIFS)
+
+    def expect(self, us, runs=300):
+        """-> mean and spread, over runs as long as ours, of frames delivered and of the share of sends that collide;
+        and what one station delivers: the middle 98 % of them"""
+        dice, a, b, c = random.Random(1), [], [], []
+        for _ in range(runs):
+            good, sends, hits = self.run(us, dice)
+            a.append(sum(good))
+            b.append(sum(hits) / max(1, sum(sends)))
+            c += good
+        c.sort()
+        return statistics.mean(a), statistics.stdev(a), statistics.mean(b), statistics.stdev(b), (c[len(c) // 100], c[-1 - len(c) // 100])
+
+
+# ---------------------------------------------------------------------------------------------- the stations' software
+def frame(me, seq, octets, rate, again=False):
+    return mac.data(AP, me, AP, wt.payload(seq, octets), wt.nav(rate), to_ds=True, seq=seq & 0xFFF, retry=again)
+
+
+class Ours:
+    """A station of the reference: sends, sends again, gives up"""
+
+    def __init__(self, d, n, a, greedy=False):
+        self.name, self.me, self.sent, self.a, self.greedy = "greedy" if greedy else "ours%d" % n, bytes([2, 0, 0, 0, 1, n]), [], a, greedy
+        self.link = wt.Station(d, self.me, log=os.path.join(d, self.name + ".log"), label=self.name)
+        self.link.run(self.script, n)
+
+    def script(self, s, n):
+        s.begin()
+        s.put("set seed %d" % (n + 100 * self.a.seed))
+        s.put("set sharing 1")
+        seq = 0
+        while True:
+            seq += 1
+            for k in range(TRIES):
+                if self.greedy:
+                    s.put("set cw 0")
+                x = s.send(frame(self.me, seq, self.a.octets, self.a.rate, k > 0), self.a.rate)
+                self.sent.append((x.start, x.end))
+                if x.gap is not None:
+                    break
+            else:
+                s.put("set cw 15")
+
+
+class Device:
+    """A device under test, its queue kept filled by its host"""
+
+    def __init__(self, d, name, a):
+        self.name, self.me, self.a, self.d = name, DEVICES[name], a, d
+        self.told, self.given = {2: 0, 3: 0}, 0
+        self.link = wt.Link(d, name, os.path.join(d, name + ".log"))
+        self.link.run(self.script)
+
+    def script(self, h):
+        def give(f, rate):
+            self.given += 1
+            h.put("host-tx %d %d %s" % (rate, self.given, f[:-4].hex()))
+        # what a station sends first: openwifi has its BSSID from it, and its first frame after the start cannot be read
+        give(mac.authentication(AP, self.me, AP, 1, wt.nav(6)), 6)
+        seq, left = 0, 1
+        while True:
+            while left < self.a.queue:
+                seq, left = seq + 1, left + 1
+                give(frame(self.me, seq, self.a.octets, self.a.rate), self.a.rate)
+            t = h.step(h.now + 1000.0)
+            if t[0] == "host-rx" and t[2] in ("2", "3"):
+                left -= 1
+                self.told[int(t[2])] += 1
+
+    @property
+    def sent(self):
+        """From the words at its DAC"""
+        out = []
+        with open(os.path.join(self.d, self.name + ".air.log")) as f:
+            for l in f:
+                if l[:2] == "T ":
+                    t = int(l.split()[1]) / 40 + RADIO
+                    if out and t - out[-1][1] < 1.0:
+                        out[-1][1] = t
+                    else:
+                        out.append([t, t])
+        return [tuple(x) for x in out]
+
+
+# ---------------------------------------------------------------------------------------------- the bench
+def bench(ours, devices, a):
+    """The text of the bench: the access point in the middle, the others on a circle"""
+    import math
+    who = ["ap"] + ["ours%d" % k for k in range(1, ours + 1)] + devices
+    sig, body = [], []
+    for k, w in enumerate(who):
+        r = 0.0 if k == 0 else a.metres
+        t = 2 * math.pi * k / (len(who) - 1)
+        sig.append("    signal feed_%s : std_logic;\n    signal pos_%s : rf_position := (%.6f, %.6f, 0.0);" % (w, w, r * math.cos(t), r * math.sin(t)))
+        if w == "openwifi":
+            g = 'openwifi_station\n      generic map (NAME => "openwifi", MAC => "%s", seed => %d, frequency => FREQ, xo_ppm => 0.0)' % (DEVICES[w].hex(), 10 + a.seed)
+        elif w == "wiphy":
+            g = 'wiphy_station\n      generic map (NAME => "wiphy", seed => %d, frequency => FREQ, xo_ppm => 0.0)' % (22 + a.seed)
+        else:
+            g = 'wifi_tester\n      generic map (NAME => "%s", frequency => FREQ, run_time => %d us)' % (w, a.ms * 1000 + 100)
+        body.append("    sta_%s : entity work.%s\n      port map (ant => feed_%s);\n    ant_%s : entity work.rf_spec_antenna_wifi\n"
+                    "      generic map (frequency => FREQ, gain_dbi => 0.0)\n      port map (feed => feed_%s, air => air, position => pos_%s);" % (w, g, w, w, w, w))
+    return ("library ieee;\n    use ieee.std_logic_1164.all;\nuse work.rf_spectrum_pkg.all;\nuse work.wifi_air_pkg.all;\n\nentity share is\nend entity;\n\n"
+            "architecture bench of share is\n    constant FREQ : real := wifi_channel_hz(6);\n    signal air : std_logic;\n%s\nbegin\n%s\nend architecture;\n" % (
+                "\n".join(sig), "\n".join(body)))
+
+
+def sources(d, devices):
+    s = [os.path.join(RF, "ad9361", "rf_spectrum_pkg.vhd"), os.path.join(RF, "ad9361", "ad9361_pkg.vhd"), os.path.join(WIFI, "wifi_air_pkg.vhd"),
+         os.path.join(WIFI, "rf_spec_antenna_wifi.vhd"), os.path.join(TESTER_DIR, "wifi_tester.vhd")]
+    if any(w in DEVICES for w in devices):
+        s.append(os.path.join(WIPHY, "wiphy_radio.vhd"))
+    s += [os.path.join(WIFI, w, w + "_station.vhd") for w in devices if w in DEVICES]
+    return s + [os.path.join(d, "share_tb.vhd")]
+
+
+# ---------------------------------------------------------------------------------------------- what came of it
+def jain(x):
+    return sum(x) ** 2 / (len(x) * sum(v * v for v in x)) if any(x) else 0.0
+
+
+def account(stations, ap, a, end):
+    data = wt.airtime(a.rate, len(frame(AP, 0, a.octets, a.rate)))
+    ack = wt.airtime(mac.ack_rate(a.rate), 14)
+    span = end - WARM
+    air = sorted((s, e, st.name) for st in stations for s, e in st.sent if s < end)
+    acks = [(r.end + wt.SIFS, r.end + wt.SIFS + ack) for r in ap.heard if r.answered]
+    got = {}
+    for r in ap.heard:
+        if r.fcs_ok and r.frame.type == mac.DATA and r.start >= WARM:
+            got.setdefault(r.frame.addr2, set()).add(r.frame.seq)
+    rows = []
+    for st in stations:
+        mine = [(s, e) for s, e in st.sent if WARM <= s < end and e - s > data / 2]
+        same = late = victim = on_ack = 0
+        gaps = []
+        for s, e in mine:
+            over = [o for o in air if o[2] != st.name and o[0] < e and o[1] > s]
+            if over:
+                first = min(o[0] for o in over)
+                if s - first > CCA:
+                    late += 1
+                elif first - s > CCA:
+                    victim += 1
+                else:
+                    same += 1
+            on_ack += any(x < e and y > s for x, y in acks)
+            if not over:                 # how long the channel was free before it: since the last frame or ACK
+                before = [o[1] for o in air if o[1] <= s] + [y for _, y in acks if y <= s]
+                if before:
+                    gaps.append(s - max(before))
+        rows.append(dict(name=st.name, good=len(got.get(st.me, ())), sends=len(mine), same=same, late=late, victim=victim, on_ack=on_ack, gaps=gaps,
+                         busy=sum(e - s for s, e in mine) / span))
+    return rows, data, ack, span
+
+
+def report(mix, rows, data, ack, span, a):
+    total = sum(r["good"] for r in rows)
+    print("  %s: %d octets at %d Mb/s, %.1f ms" % (mix, a.octets, a.rate, span / 1e3))
+    print("    %-14s %6s %6s %6s | collisions: %5s %6s %7s %6s | free before it, us: %5s %6s" % (
+        "station", "frames", "share", "sends", "same", "walks", "is hit", "on an", "least", "median"))
+    print("    %-14s %6s %6s %6s | %17s %6s %7s %6s |" % ("", "", "", "", "slot", "in", "", "ACK"))
+    for r in rows:
+        print("    %-14s %6d %5.0f%% %6d | %17d %6d %7d %6d | %25s %6s" % (
+            SHOWN.get(r["name"], r["name"]), r["good"], 100.0 * r["good"] / max(1, total), r["sends"], r["same"], r["late"], r["victim"], r["on_ack"],
+            "%.1f" % min(r["gaps"]) if r["gaps"] else "-", "%.1f" % statistics.median(r["gaps"]) if r["gaps"] else "-"))
+    sends = sum(r["sends"] for r in rows)
+    hit = sum(r["same"] + r["late"] + r["victim"] for r in rows) / max(1, sends)
+    n = len(rows)
+    m, dm, c, dc, one = Rules(n, data, ack).expect(span)
+    mbps = a.octets * 8 / span
+    print("    together %d frames, %.1f Mb/s, %.0f%% of the sends in a collision, fairness %.2f; by the rules %d stations: %.0f +- %.0f frames, %.1f Mb/s, %.0f +- %.0f%%" % (
+        total, total * mbps, 100 * hit, jain([r["good"] for r in rows]), n, m, dm, m * mbps, 100 * c, 100 * dc))
+    print("    one of %d equals delivers %d to %d frames (98 of 100 times)%s" % (n, *one, "".join("; %s %d" % (SHOWN.get(r["name"], r["name"]), r["good"]) for r in rows if r["name"][:4] != "ours")))
+    if any(r["name"][:4] != "ours" for r in rows):
+        return True
+    ok = abs(total - m) <= 3 * dm + 1 and abs(hit - c) <= 3 * dc + 0.005 and not any(r["late"] or r["on_ack"] for r in rows)
+    print("    %s  the reference's stations %s" % (("PASS", "share as the rules have it") if ok else ("FAIL", "do not share as the rules have it")))
+    return ok
+
+
+def parse(mix):
+    ours, devices = 0, []
+    for p in mix.split("+"):
+        if p.isdigit():
+            ours = int(p)
+        elif (p in DEVICES or p == "greedy") and p not in devices:
+            devices.append(p)
+        else:
+            raise SystemExit("what is %r in %r?" % (p, mix))
+    return ours, devices
+
+
+def one(a, mix):
+    ours, devices = parse(mix)
+    d = os.path.join(os.path.abspath(a.work), mix.replace("+", "_") + ("" if a.seed == 1 else "_s%d" % a.seed))
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "share_tb.vhd"), "w") as f:
+        f.write(bench(ours, devices, a))
+    libs = []
+    if "wiphy" in devices:
+        import wiphy_arena as tool
+        t = tool.Arena(argparse.Namespace(nvc_build=a.nvc_build, work=a.work, keep=True))
+    else:
+        import wifi_air_check as tool
+        t = tool.Tool(a.nvc_build, a.work)
+    tool.TOP, tool.SOURCES = "share", sources(d, devices)
+    if "openwifi" in devices:
+        libs.append(os.path.join(os.path.abspath(a.work), "build", "obj", "libopenwifi_device.so"))
+    t.generate(d, {})
+    ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
+
+    def listen(s):
+        s.begin()
+        s.put("set seed %d" % (99 + 100 * a.seed))
+        s.sleep(a.ms * 1000.0)
+    ap.run(listen)
+    stations = [Ours(d, k, a) for k in range(1, ours + 1)] + [Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices]
+    cmd = t.nvc + ["-r", "--ieee-warnings=off", "--load=" + ",".join([os.path.join(t.nb, "lib", "sv2vhdl", "libarena.so"), STATION] + libs), "resolved_share"]
+    t0 = time.time()
+    with open(os.path.join(d, "nvc.log"), "w") as f:
+        rc = subprocess.run(cmd, cwd=d, env=dict(t.env, WIFI_TESTER_DIR=d), stdout=f, stderr=subprocess.STDOUT).returncode
+    for l in [ap] + [s.link for s in stations]:
+        l.thread.join(5)
+        if l.error:
+            raise SystemExit("%s: %s" % (l.label, l.error))
+    if rc:
+        raise SystemExit("nvc ended with %d (%s/nvc.log)" % (rc, d))
+    ok = report(mix, *account(stations, ap, a, ap.now), a)
+    for s in stations:
+        if isinstance(s, Device):
+            print("    %s's host is told: %d arrived, %d lost" % (SHOWN[s.name], s.told[2], s.told[3]))
+    print("    (%.0f s; %s)" % (time.time() - t0, d), flush=True)
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mix", nargs="+")
+    ap.add_argument("--hw", help="openwifi-hw")
+    ap.add_argument("--rx", help="openofdm_rx")
+    ap.add_argument("--src", default=os.environ.get("WIPHY_SRC"))
+    ap.add_argument("--host-pkg", default=os.environ.get("WIPHY_HOST_PKG"))
+    ap.add_argument("--nvc-build", default=os.environ.get("NB"))
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--keep", action="store_true", help="do not build the devices again")
+    ap.add_argument("--ms", type=float, default=30.0, help="simulated time")
+    ap.add_argument("--octets", type=int, default=500, help="of payload in a frame")
+    ap.add_argument("--rate", type=int, default=24, choices=wt.RATES)
+    ap.add_argument("--metres", type=float, default=10.0, help="of each station from the access point")
+    ap.add_argument("--queue", type=int, default=3, help="frames a device's host keeps with it")
+    ap.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args()
+    if not a.nvc_build:
+        raise SystemExit("needs --nvc-build (or NB)")
+    if not os.path.exists(STATION):
+        raise SystemExit("no %s: run make in %s" % (STATION, TESTER_DIR))
+    devices = {w for m in a.mix for w in parse(m)[1]}
+    if not a.keep:
+        if "wiphy" in devices:           # (empties the directory)
+            import wiphy_arena
+            import wiphy_build
+            if not (a.src and a.host_pkg):
+                raise SystemExit("needs --src and --host-pkg (or WIPHY_SRC, WIPHY_HOST_PKG)")
+            t = wiphy_arena.Arena(a)
+            wiphy_build.Build(a.src, t.nb, t.libs, std="2040").analyse("wlan", os.path.join(WIPHY, "wiphy_live_host.vhd"), relaxed=True)
+        if "openwifi" in devices:
+            import openwifi_build
+            if not (a.hw and a.rx):
+                raise SystemExit("needs --hw and --rx")
+            openwifi_build.build_device(a.hw, a.rx, os.path.join(os.path.abspath(a.work), "build"))
+    if len(a.mix) == 1:
+        return one(a, a.mix[0])
+    rest = [x for k, v in vars(a).items() if k not in ("mix", "keep") and v is not None for x in ("--" + k.replace("_", "-"), str(v))]
+    runs = [subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), m, "--keep"] + rest, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             universal_newlines=True) for m in a.mix]
+    bad = 0
+    for r in runs:
+        print(r.communicate()[0].rstrip(), flush=True)
+        bad |= r.returncode
+    return bad
+
+
+if __name__ == "__main__":
+    sys.exit(main())

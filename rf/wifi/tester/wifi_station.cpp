@@ -22,6 +22,11 @@
 // Commands:
 //   tx <id> <dcf | us> <rate> <wait for an ACK 0|1> <hex>      dcf: when the rules allow; else at that time
 //   set me <hex> | ack <0|1> | cts <0|1> | ppm <x> | dbm <x>
+//   set seed <n>            its own dice and noise; without it all stations have the same
+//   set sharing <0|1>       all the rules for a channel with others on it: the window doubles after a frame without an ACK
+//                           (the script sends it again), it waits EIFS after a broken frame, keeps clear for the Duration
+//                           in others' frames, and gives an ACK 45 us to begin.  Off: a tester that looks for late ACKs
+//   set cw <n>              the window for the next frame, 15 to 1023: the script gives up a frame
 //   set fault <name>        misbehave, for the tests of the tests: sifs rate anyone fcs difs slots short deaf
 //   host-tx <rate> <cookie> <hex>                 (host) a frame without its FCS
 //   stop
@@ -40,6 +45,7 @@ typedef std::complex<float> cf;
 typedef std::vector<uint8_t> Octets;
 static const double FS = 20.0;                                          // samples a microsecond
 static const int64_t SIFS_N = 320, SLOT_N = 180, DIFS_N = 680, NEVER = INT64_MAX / 4;       // 16 (10 + 6), 9, 34 us
+static const int64_t EIFS_N = 16 * 20 + 44 * 20 + 680, ACK_TIMEOUT_N = 45 * 20;            // an ACK at 6 Mb/s and DIFS; SIFS, extension, slot, 20
 static const int ACK_WAIT_N = 60 * 20;                                  // an ACK is waited for this long: a late one is seen, and seen to be late
 
 static std::string hex(const uint8_t *p, int n)
@@ -335,6 +341,9 @@ struct Station {
     bool was_sending = false;
     int slots = -1, slots_used = 0;
     int64_t idle_from = 0;
+    bool sharing = false;
+    int cw = 15;
+    int64_t nav = 0, count_from = 0, ifs = DIFS_N;                      // reserved until; slots do not count before; the space due
     bool own = false;                                                   // `out` is a frame of the script's, not an answer
     std::vector<cf> answer;
     int64_t answer_at = NEVER, ack_until = NEVER;
@@ -369,6 +378,15 @@ struct Station {
             ppm = atof(l + 8);
         else if (!strncmp(l, "set dbm ", 8))
             dbm = atof(l + 8);
+        else if (!strncmp(l, "set seed ", 9)) {
+            const uint64_t n = strtoull(l + 9, nullptr, 10);
+            dice = 88172645463325252ULL ^ n * 0x9E3779B97F4A7C15ULL;
+            rng = Noise(4242 + n);
+            scr = n * 37 % 127;
+        } else if (!strncmp(l, "set sharing ", 12))
+            sharing = atoi(l + 12);
+        else if (!strncmp(l, "set cw ", 7))
+            cw = atoi(l + 7);
         else if (!strncmp(l, "set fault ", 10))
             fault = l + 10;
         else {
@@ -398,9 +416,14 @@ struct Station {
         own = mine;
     }
 
+    // where the count of slots starts
+    int64_t base() const { return std::max(idle_from + ifs, count_from); }
+
     void heard(const Heard &h)
     {
         char b[300];
+        if (sharing)
+            ifs = h.frame && h.fcs ? DIFS_N : EIFS_N;
         if (!h.frame) {
             snprintf(b, sizeof b, "bad %.3f %.1f SIGNAL", h.start / FS, to_dbm(h.power));
             say(b);
@@ -410,6 +433,8 @@ struct Station {
         const int type = h.octets ? p[0] & 0xFC : -1;
         const bool to_me = (h.fcs || fault == "fcs") && h.octets >= 14 && (!memcmp(p + 4, me, 6) || (fault == "anyone" && !(p[4] & 1)));
         bool answered = false;
+        if (sharing && h.fcs && h.octets >= 14 && !to_me && !(p[3] & 0x80))
+            nav = std::max(nav, h.end + (int64_t)(p[2] | p[3] << 8) * 20);      // (from the last sample, as the 34 us are)
         // the answers that cannot wait: ACK to data and management, CTS to RTS
         const bool control = (type & 0x0C) == 4, rts = type == 0xB4;
         if (to_me && h.octets >= (rts ? 20 : 28) && ((!control && ack_on) || (rts && cts_on))) {
@@ -441,6 +466,11 @@ struct Station {
     {
         char b[160];
         ack_until = NEVER;
+        if (sharing && now_sending.wait) {
+            cw = ack >= 0 ? 15 : std::min(2 * cw + 1, 1023);
+            if (ack < 0)
+                count_from = rx.n;
+        }
         snprintf(b, sizeof b, "sent %d %.3f %.3f %.3f %d %d", now_sending.id, sent_from / FS, sent_to / FS, ack, rate, slots_used);
         say(b);
     }
@@ -464,10 +494,10 @@ struct Station {
         }
         was_sending = sending;
         // the medium: idle since when?  Busy: something being received, or more than -82 dBm in 0.8 us
-        const bool busy = fault != "deaf" && (sending || rx.state != Demodulator::SEARCH || rx.energy / 16 * noise_w > 6.3e-12);
+        const bool busy = fault != "deaf" && (sending || rx.state != Demodulator::SEARCH || rx.energy / 16 * noise_w > 6.3e-12 || m < nav);
         if (busy) {
-            if (slots > 0 && idle_from + DIFS_N < m) {
-                const int64_t gone = (m - idle_from - DIFS_N) / SLOT_N;
+            if (slots > 0 && base() < m) {
+                const int64_t gone = (m - base()) / SLOT_N;
                 slots = slots > gone ? slots - gone : 0;
             }
             idle_from = m + 1;
@@ -475,8 +505,9 @@ struct Station {
         if (m + 1 == out_to && own) {
             sent_from = out_from;
             sent_to = out_to;
+            ifs = DIFS_N;
             if (now_sending.wait)
-                ack_until = out_to + ACK_WAIT_N;
+                ack_until = out_to + (sharing ? ACK_TIMEOUT_N : ACK_WAIT_N);
             else
                 finish(-1, 0);
         }
@@ -512,9 +543,9 @@ struct Station {
                     dice ^= dice << 13;
                     dice ^= dice >> 7;
                     dice ^= dice << 17;
-                    slots = slots_used = fault == "slots" ? 3 : (dice >> 20) & 15;
+                    slots = slots_used = fault == "slots" ? 3 : (dice >> 20) & cw;
                 }
-                go = !busy && t >= idle_from + (fault == "difs" ? SIFS_N : DIFS_N) + slots * SLOT_N;
+                go = !busy && t >= (fault == "difs" ? idle_from + SIFS_N : base()) + slots * SLOT_N;
             } else
                 go = t >= f.at * FS;
             if (go) {

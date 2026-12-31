@@ -74,3 +74,5 @@ interface is (`../wiphy/wiphy_live_host.vhd` is one, `../openwifi/openwifi_stati
 - The planted faults show that the tests catch those ten; tester and reference device share their code, so a
   misreading of the standard common to both would pass.  Intervals and limits are from recollection.
 - One simulation only so far, not federated.
+- `set sharing 1` gives the station the rules for a channel with others on it (window, EIFS, reservations); the tests here
+  leave it off.  Several stations at once: [`../share`](../share/README.md).

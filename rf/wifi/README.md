@@ -522,4 +522,5 @@ The files are analysed with `--relaxed` (a shared variable that is not of a prot
   a neighbouring channel that is over the edge of its 20 MHz comes back in at the other edge.
 - In the benches of this page the reference's frames are made before the run.  The tester that
   answers a device while it runs is in [`tester`](tester/README.md).
-- A second outside design, openwifi, is in [`openwifi`](openwifi/README.md); the two on the air together in [`pair`](pair/README.md).
+- A second outside design, openwifi, is in [`openwifi`](openwifi/README.md); the two on the air together in [`pair`](pair/README.md),
+  several stations on a full channel in [`share`](share/README.md).
