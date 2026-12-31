@@ -183,8 +183,9 @@ struct Device {
         write(XPU, 13, 0);
     }
 
-    // octets: without the FCS.  rate in Mb/s.  tries: how often in all if no ACK comes
-    int send(const uint8_t *octets, int n, int rate, int ack, int tries)
+    // octets: without the FCS.  rate in Mb/s.  tries: how often in all if no ACK comes.  queue: Linux's order, 0 voice,
+    // 1 video, 2 best effort, 3 background
+    int send(const uint8_t *octets, int n, int rate, int ack, int tries, int queue = 2)
     {
         static const int R[8] = {6, 9, 12, 18, 24, 36, 48, 54};
         int hw = -1;
@@ -195,7 +196,6 @@ struct Device {
             return -1;
         const int words = (n + 7) / 8, id = next_id;
         next_id = (next_id + 1) & 63;
-        const int queue = 2; // best effort
         write(TX_INTF, 4, 0);
         write(TX_INTF, 8, queue << 26 | id << 20 | queue << 18 | (tries ? (tries - 1) & 15 : 0) << 14 | (ack ? 1 : 0) << 13 | words);
         std::vector<uint64_t> w(words, 0);
@@ -406,6 +406,7 @@ int openwifi_done(Device *d, double *meta)
 struct Seat {
     Device *d;
     int cookie[64]{};
+    bool windows = false; // the access classes' own
 };
 static std::vector<Seat> seats;
 
@@ -436,7 +437,18 @@ void ow_send(double h, const double *buf, int64_t)
         o[i] = (uint8_t)buf[3 + i];
     if (o.size() >= 24 && (o[0] == 0x80 || o[0] == 0xB0)) // mac80211 sets the BSSID when it starts to beacon or to join
         openwifi_set_bssid(s.d, &o[16]);
-    const int id = s.d->send(o.data(), o.size(), R[(int)buf[0] & 7], !(o.size() > 4 && (o[4] & 1)), 7);
+    int queue = 2;
+    bool ack = !(o.size() > 4 && (o[4] & 1));
+    if (o.size() >= 26 && (o[0] & 0x8C) == 0x88) { // QoS data: mac80211 finds the queue from the priority, and has given each its window
+        static const int QUEUE[8] = {2, 3, 3, 2, 1, 1, 0, 0};
+        const int control = (o[1] & 3) == 3 && o.size() >= 32 ? 30 : 24;
+        queue = QUEUE[o[control] & 7];
+        ack = ack && !(o[control] >> 5 & 3);
+        if (!s.windows) // openwifi_conf_tx in sdr.c; "aifs and txop ignored", it says
+            s.d->write(XPU, 19, 0xa4a44332);
+        s.windows = true;
+    }
+    const int id = s.d->send(o.data(), o.size(), R[(int)buf[0] & 7], ack, 7, queue);
     if (id >= 0)
         s.cookie[id] = (int)buf[1];
 }

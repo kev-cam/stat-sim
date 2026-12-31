@@ -7,7 +7,7 @@ Needs an nvc at 322dbb5e3 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg
 
     make                                             libwifi_station.so (g++, FFTW)
     python3 station_check.py                         its radio by itself, against ../wifi_phy.py
-    NB=... python3 selftest.py --work DIR            a device that ought to pass, then with ten faults, one at a time
+    NB=... python3 selftest.py --work DIR            a device that ought to pass, then with eleven faults, one at a time
     NB=... WIPHY_SRC=... WIPHY_HOST_PKG=... \
         python3 ../wiphy/wiphy_tester.py --work DIR ap|client|both      bladeRF-wiphy (about 7 minutes a part)
 
@@ -31,7 +31,10 @@ is the same every time.  `tester.log` in the run's directory has every frame.
 | rts | CTS in 16 us |
 | retry | without an ACK: sent again, Retry bit, same sequence number |
 | difs, backoff, defer | gaps between its frames; their spread in slots; a channel that is busy |
+| qos ack, no ack, block ack | QoS data: acknowledged if it asks for that; not with the policy No Ack, nor if it is left to a Block Ack |
 | last symbol | every OFDM symbol the frame's length calls for |
+
+The three on QoS are for any device that acknowledges QoS data; one that does not gets a note and no verdict.
 
 Use it within some 60 m at 0 dBm: further off the link itself loses the fast rates, and the tests say so as failures.
 
@@ -71,7 +74,9 @@ interface is (`../wiphy/wiphy_live_host.vhd` is one, `../openwifi/openwifi_stati
 
 ## Limits
 
-- No encryption, no QoS or aggregation, no 802.11b rates, no fragments, no power saving; one device at a time.
+- The station has the four access classes of QoS (`set classes 1`, tried in [`share`](../share/README.md)); the tests of a
+  single device ask only for the ACKs.  Nobody announces QoS on joining (no WMM elements).
+- No encryption or aggregation, no 802.11b rates, no fragments, no power saving; one device at a time.
 - The tester does not hear while it sends.
 - The planted faults show that the tests catch those ten; tester and reference device share their code, so a
   misreading of the standard common to both would pass.  Intervals and limits are from recollection.

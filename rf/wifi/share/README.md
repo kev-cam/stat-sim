@@ -63,6 +63,76 @@ the channel openwifi is the faster for it, so a test of one device praises what 
 **Both:** bladeRF-wiphy's 25 us come before openwifi's 37.  openwifi then sometimes begins 12 us into bladeRF-wiphy's frame:
 at 25 us it was already on its way.  The others get through in between, since openwifi draws slots when it finds the channel busy.
 
+## With access classes (QoS)
+
+`vo`, `vi`, `be`, `bk` in a mix are stations of the reference with frames of one class only: voice, video, best effort,
+background.  `vo/bk` is one with both, `all` one with the four, `3bk` three stations, `openwifi:vo/bk` the device, its host with frames for
+both queues.  `vo@1000` has a voice frame every 1000 us and not always one more; for those it says how long they took, from the
+moment they came to the end of their ACK.
+
+    NB=... python3 share.py --work DIR 2vo 3be+3bk 2+2vo 2all                 the reference against the rules
+    NB=... python3 share.py --hw ... --rx ... --work DIR openwifi:bk+2vo@1000 bk+2vo@1000
+
+A station with classes has a queue, a window and a count of slots for each, with the standard's defaults for a station,
+from recollection:
+
+| | AIFSN: after 16 us, slots | window | may keep the channel |
+|---|---|---|---|
+| voice | 2 | 3 to 7 | 1.504 ms |
+| video | 2 | 7 to 15 | 3.008 ms |
+| best effort | 3 | 15 to 1023 | a frame |
+| background | 7 | 15 to 1023 | a frame |
+
+Two classes of a station that come to their turn together: the higher one sends, the lower one takes it for a collision.
+A station with classes takes a slot off as it begins, one without when it is over.
+
+`Rules` knows all of this too.  Pooled over runs of 18 ms (the spread is the rules' own):
+
+| mix | runs | frames | by the rules |
+|---|---|---|---|
+| 2vi | 16 | 1040 | 1046 +- 4 |
+| 2all | 8 | voice 268, video 225, best effort 2, background 0 | 277 +- 29, 215 +- 30, 3 +- 2, 0 |
+| 3be+3bk | 8 | best effort 348, background 52 | 340 +- 12, 49 +- 7 |
+| 2+2vo | 4 | voice 242, without classes 7 | 241 +- 5, 4 +- 2 |
+
+Background stations wrongly given best effort's AIFSN are 12 spreads off.  Ten runs of 2vi and 2vo were also replayed on paper
+with the station's own dice: every send in the same order, every collision, the times within 1.6 us from one to the next.
+
+### openwifi (2026-12-31)
+
+Its host puts a frame into the queue of its class and sets the windows, as the Linux driver does; that driver leaves AIFS
+and the time to keep the channel out ("aifs and txop ignored").  18 ms each, seeds 1 to 3, and the reference's own station in its place:
+
+| | openwifi | the reference's |
+|---|---|---|
+| it has background only, two others a voice frame a millisecond: these take, in the middle | 0.9 to 2.4 ms, 7.7 at most | 0.2 to 0.4 ms, 0.5 at most |
+| the same: sends in a collision | 27 to 30 % | none |
+| it has background only, two others always voice: its background gets through | 15, 7, 2 frames | none |
+| it has a voice frame a millisecond, and background; two others best effort: these get through | nothing | 26 to 30 frames |
+| its own voice frames then take, in the middle | 0.40 to 0.48 ms | 0.29 to 0.40 ms |
+| voice and background, always, nobody else | voice only | voice only |
+
+**Its background traffic spoils the voice of others.**  Its next
+frame comes 37 us after an ACK, without a backoff (above); 79 and slots are due for background, 34 and slots for voice, so it
+beats nearly every voice frame and collides with the rest.  The AIFS alone is not it: the reference's station with 34 us for background
+and all else right leaves the voice 0.30 to 0.42 ms (1.3 at most).  Without its slots too, it lets no voice through at all.
+Its own voice is served well: that queue comes first, and it waits for no more than the background frame on its way.
+That steady voice leaves nothing for its own background is no fault of its: the reference's station does the same.
+
+### bladeRF-wiphy (2026-12-31)
+
+One queue and no classes in the hardware.  Two seeds, 8 ms each, about 16 voice frames offered in each of the first rows:
+
+| | bladeRF-wiphy | the reference's |
+|---|---|---|
+| it has background only, two others a voice frame a millisecond: of the voice there arrive | 11, 4 | 16, 16 |
+| these take, in the middle (of those that arrived) | 0.8 to 2.7 ms | 0.2 to 0.4 ms |
+| it has voice, always, two others background: it delivers | 7, 11 | 29, 29 |
+| and the background of the others | 7, 7 | none |
+
+So it is wrong both ways: its background goes before the others' voice, and its voice loses to the others' background.
+4 of its 13 and 4 of its 15 sends of voice went out on somebody's ACK.
+
 ## A simulation for each device
 
 As vendors would meet: each brings a simulator of its own, and the arena joins them.  `--fed devices` gives each device its
@@ -113,4 +183,6 @@ What it cannot do is to go faster than the slowest: with bladeRF-wiphy nearly al
 - In the mix of both openwifi now and then begins 17 to 19 us after the last frame; not looked into.
 - "Walks in" is not always against the rules: who missed a frame's start need heed only what is over -62 dBm, and here
   the stations hear each other at -60 to -71.  The reference's keep clear from -82 dBm on.
+- With classes: no block ACK, no admission control, no parameters from the access point, the retry of a frame lost inside a
+  held channel waits for a new turn.
 - The reference waits for an ACK, slots and EIFS as recollected from IEEE 802.11, like all of the tester.

@@ -27,7 +27,7 @@ wifi_air_check.SOURCES = [os.path.join(RF, "ad9361", "rf_spectrum_pkg.vhd"), os.
 TESTER, DEVICE = bytes.fromhex("020000000002"), bytes.fromhex("020000000001")
 # fault -> the steps that must fail for it
 FAULTS = {"sifs": {"ack time", "rts"}, "rate": {"ack rate"}, "anyone": {"not for it"}, "fcs": {"bad FCS"}, "difs": {"difs"},
-          "slots": {"backoff"}, "short": {"last symbol"}, "deaf": {"defer"}, "once": {"retry"}, "same": {"retry"}}
+          "slots": {"backoff"}, "short": {"last symbol"}, "deaf": {"defer"}, "once": {"retry"}, "same": {"retry"}, "policy": {"no ack", "block ack"}}
 
 
 def one(a, part, fault):

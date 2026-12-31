@@ -76,7 +76,14 @@ class Sent:
     def __init__(self, t):
         self.start, self.end = float(t[1]), float(t[2])
         self.gap = float(t[3]) - self.end if float(t[3]) >= 0 else None
-        self.ack_rate, self.slots = int(t[4]), int(t[5])
+        self.id, self.ack_rate, self.slots = int(t[0]), int(t[4]), int(t[5])
+
+
+class Done:
+    """The end of a frame in one of the access classes: acknowledged (if it was to be) or given up, after so many tries."""
+
+    def __init__(self, t):
+        self.id, self.good, self.tries = int(t[0]), t[1] == "1", int(t[2])
 
 
 class Link:
@@ -162,6 +169,8 @@ class Station(Link):
             return r
         if t[0] == "sent":
             return Sent(t[1:])
+        if t[0] == "done":
+            return Done(t[1:])
         if t[0] == "bad":
             self.bad.append((float(t[1]), float(t[2])))
             self.note("%10.2f  hears  a preamble at %s dBm, then no SIGNAL" % (float(t[1]), t[2]))
@@ -496,9 +505,33 @@ def data_tests(s, rep, dut, frame):
         n += 1
         s.send(frame(payload(n, size)), 6)
         s.wait(back, 2000)
+    acknowledgement(s, rep, dut, frame)
     mine = [r for r in s.heard if r.frame.addr2 == dut or (r.frame.type == mac.CTRL and r.frame.addr1 == s.me)]
     short = sorted(set((len(r.octets), r.rate) for r in mine if r.last < -6))
     rep.add(not short, "last symbol", "there in all %d frames" % len(mine) if not short else "missing in frames of %s" % ", ".join("%d octets at %d Mb/s" % x for x in short[:8]))
+
+
+def acknowledgement(s, rep, dut, frame):
+    """QoS data says itself how it is to be acknowledged.  (To a device that has not said it knows QoS: one that takes
+    such frames has to read all of that field; one that does not acknowledge them at all is not judged.)"""
+    plain = mac.Frame(frame(payload(0, 60)))
+
+    def got(policy, tries=3):
+        out = []
+        for _ in range(tries):
+            f = mac.data(dut, s.me, plain.addr3, payload(0, 60), nav(24) if policy == mac.NORMAL_ACK else 0, to_ds=bool(plain.flags & mac.TO_DS),
+                         from_ds=bool(plain.flags & mac.FROM_DS), seq=s.next_seq(), tid=mac.VOICE_TID, policy=policy)
+            out.append(s.send(f, 24).gap)            # (it listens for an ACK, wanted or not)
+            s.sleep(60)
+        return out
+    asked = got(mac.NORMAL_ACK)
+    if all(g is None for g in asked):
+        rep.add(None, "qos ack", "QoS data that asks for an ACK gets none: nothing to be said of the others")
+        return
+    rep.add(True, "qos ack", "QoS data that asks for an ACK: %d of 3 acknowledged" % sum(g is not None for g in asked))
+    for policy, step, what in ((mac.NO_ACK, "no ack", "QoS data with No Ack"), (mac.BLOCK_ACK, "block ack", "QoS data left to a Block Ack")):
+        g = [x for x in got(policy) if x is not None]
+        rep.add(not g, step, "%s: %s" % (what, "none of 3 acknowledged" if not g else "%d of 3 acknowledged all the same" % len(g)))
 
 
 def carrier(s, rep, dut, hz):

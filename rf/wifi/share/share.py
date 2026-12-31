@@ -9,6 +9,9 @@ share.py -- a full channel: stations that always have a frame to send, all to on
 
 A MIX is the stations of a run: a number of the reference's and the devices, as 5, 4+openwifi, 4+wiphy, 3+openwifi+wiphy.
 "greedy" is one of the reference's that draws no slots and is right in all else: what that alone does to the others.
+With access classes (QoS): vo, vi, be, bk are a station of the reference with only voice, video, best effort or background
+frames, vo/bk one with both, all with the four, 3bk three stations; openwifi:vo/bk is the device with its host filling a
+queue for each.  vo@1000: a voice frame every 1000 us, not always one more; then it says how long they took.
 The access point is the tester's station too, in the middle of a circle on which the others stand.  Nobody joins: the
 frames are sent as they would be after that, all of one length and rate.  The runs of one call go at the same time.
 
@@ -28,6 +31,7 @@ import os
 import json
 import math
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -54,63 +58,150 @@ WARM = 2000.0                            # us left out at the start
 
 
 # ---------------------------------------------------------------------------------------------- the rules by themselves
-class Rules:
-    """n stations that hear each other and always have a frame; slots are counted as the reference does it."""
+class Way:
+    """How a station, or one access class of it, gets at the channel.  (The standard's defaults for a station, OFDM)"""
 
-    def __init__(self, n, data, ack):
-        self.n, self.data, self.ack = n, data, ack
+    def __init__(self, aifsn, least, most, txop=0.0, plain=False):
+        self.aifs, self.least, self.most, self.txop, self.plain = wt.SIFS + aifsn * wt.SLOT, least, most, txop, plain
+
+
+PLAIN = Way(2, 15, 1023, plain=True)     # without classes
+CLASSES = ("vo", "vi", "be", "bk")       # Linux's order, mac.VOICE to mac.BACKGROUND
+SPOKEN = dict(vo="voice", vi="video", be="best effort", bk="background")
+WAYS = dict(vo=Way(2, 3, 7, 1504.0), vi=Way(2, 7, 15, 3008.0), be=Way(3, 15, 1023), bk=Way(7, 15, 1023))
+TID = dict(vo=6, vi=5, be=0, bk=1)
+
+
+class Rules:
+    """Stations that hear each other and always have a frame in each of their classes; slots are counted as the
+    reference does it: without classes when they are over, with them as they begin.
+    stations: for each its Ways, the higher class first.  data, ack: how long they last (with classes, without)"""
+
+    def __init__(self, stations, data, ack):
+        self.stations, self.data, self.ack = stations, data, ack
 
     def run(self, us, dice):
-        """-> frames delivered, sends, sends that collided, of each station"""
-        good, sends, hits = [0] * self.n, [0] * self.n, [0] * self.n
-        cw, tries = [15] * self.n, [0] * self.n
-        slots = [dice.randint(0, 15) for _ in range(self.n)]
-        base = [wt.DIFS] * self.n
+        """-> frames delivered, sends, sends that collided, of each class of each station, in `us` after WARM: what has begun
+        by then and ended at the end, as `account` has it (bursts of 3 ms make a difference of the window's place)"""
+        st = self.stations
+        who = [(k, c) for k, w in enumerate(st) for c in range(len(w))]
+        good, sends, hits, tries = ({x: 0 for x in who} for _ in range(4))
+        way = {(k, c): st[k][c] for k, c in who}
+        cw = {x: way[x].least for x in who}
+        slots = {x: dice.randint(0, cw[x]) for x in who}
+        base = {x: way[x].aifs for x in who}
+
+        def failed(x):
+            tries[x] += 1
+            cw[x] = min(2 * cw[x] + 1, way[x].most)
+            if tries[x] == TRIES:
+                cw[x], tries[x] = way[x].least, 0
+            slots[x] = dice.randint(0, cw[x])
+
         while True:
-            at = [b + wt.SLOT * s for b, s in zip(base, slots)]
-            first = min(at)
-            if first > us:
+            at = {x: base[x] + wt.SLOT * slots[x] for x in who}
+            first = min(at.values())
+            if first > WARM + us:
                 return good, sends, hits
-            who = [k for k in range(self.n) if at[k] < first + 1.0]        # a microsecond to hear another begin
-            end = max(at[k] for k in who) + self.data
-            for k in range(self.n):
-                if k not in who:
-                    slots[k] -= max(0, int((first + 0.5 - base[k]) / wt.SLOT))
-            for k in who:
-                sends[k] += 1
-            if len(who) == 1:
-                k = who[0]
-                good[k] += 1
-                cw[k], tries[k], slots[k] = 15, 0, dice.randint(0, 15)
-                base = [end + wt.SIFS + self.ack + wt.DIFS] * self.n
+            on, drawn = {}, set()                                       # station -> its class that sends
+            for x in who:                                               # (a microsecond to hear another begin)
+                if at[x] < first + 1.0 and at[x] <= min(at[y] for y in who if y[0] == x[0]) + 0.01:
+                    if x[0] not in on:
+                        on[x[0]] = x
+                    else:                                               # two of one station's: the lower one's turn to back off
+                        failed(x)
+                        drawn.add(x)
+            end = max(at[x] + self.data[way[x].plain] for x in on.values())
+            for x in who:
+                if x not in on.values() and x not in drawn and first + 0.5 >= base[x]:
+                    slots[x] = max(0, slots[x] - int((first + 0.5 - base[x]) / wt.SLOT) - (not way[x].plain))
+            if len(on) == 1:
+                x, = on.values()
+                w, t = way[x], at[x]
+                one = self.data[w.plain] + wt.SIFS + self.ack
+                n = 1 + (int((w.txop - one) / (one + wt.SIFS)) if w.txop > one else 0)
+                for j in range(n):
+                    begun = t + j * (one + wt.SIFS)
+                    if begun >= WARM and begun + one <= WARM + us:
+                        sends[x], good[x] = sends[x] + 1, good[x] + 1
+                t += n * (one + wt.SIFS) - wt.SIFS
+                cw[x], tries[x] = w.least, 0
+                slots[x] = dice.randint(0, w.least)
+                base = {y: t + way[y].aifs for y in who}
                 continue
-            for k in range(self.n):                                     # the others heard a broken frame: EIFS
-                base[k] = end + wt.SIFS + wt.airtime(6, 14) + wt.DIFS
-            for k in who:
-                hits[k] += 1
-                tries[k] += 1
-                cw[k] = min(2 * cw[k] + 1, 1023)
-                if tries[k] == TRIES:
-                    cw[k], tries[k] = 15, 0
-                slots[k] = dice.randint(0, cw[k])
-                base[k] = max(at[k] + self.data + 45.0, end + wt.DIFS)
+            for x in who:
+                if x[0] not in on:                                      # the others heard a broken frame: EIFS
+                    base[x] = end + wt.SIFS + wt.airtime(6, 14) + way[x].aifs
+                    continue
+                mine = on[x[0]]                                         # the senders waited for an ACK
+                over = at[mine] + self.data[way[mine].plain] + 45.0
+                base[x] = max(over + (0 if way[x].plain else way[x].aifs), end + way[x].aifs)
+            for x in on.values():
+                if at[x] >= WARM:
+                    sends[x] += 1
+                    hits[x] += 1
+                failed(x)
 
     def expect(self, us, runs=300):
-        """-> mean and spread, over runs as long as ours, of frames delivered and of the share of sends that collide;
-        and what one station delivers: the middle 98 % of them"""
-        dice, a, b, c = random.Random(1), [], [], []
+        """-> mean and spread, over runs as long as ours: of all frames delivered, of the share of sends that collide, of
+        each class's frames (by its Way); and what one station delivers: the middle 98 % of them"""
+        dice, a, b, c, by = random.Random(1), [], [], [], {}
         for _ in range(runs):
             good, sends, hits = self.run(us, dice)
-            a.append(sum(good))
-            b.append(sum(hits) / max(1, sum(sends)))
-            c += good
+            a.append(sum(good.values()))
+            b.append(sum(hits.values()) / max(1, sum(sends.values())))
+            c += [sum(n for (k, _), n in good.items() if k == j) for j in range(len(self.stations))]
+            sums = {}
+            for (k, j), n in good.items():
+                w = self.stations[k][j]
+                sums[w] = sums.get(w, 0) + n
+            for w, n in sums.items():
+                by.setdefault(w, []).append(n)
         c.sort()
-        return statistics.mean(a), statistics.stdev(a), statistics.mean(b), statistics.stdev(b), (c[len(c) // 100], c[-1 - len(c) // 100])
+        return (statistics.mean(a), statistics.stdev(a), statistics.mean(b), statistics.stdev(b), {w: (statistics.mean(n), statistics.stdev(n)) for w, n in by.items()},
+                (c[len(c) // 100], c[-1 - len(c) // 100]))
 
 
 # ---------------------------------------------------------------------------------------------- the stations' software
-def frame(me, seq, octets, rate, again=False):
-    return mac.data(AP, me, AP, wt.payload(seq, octets), wt.nav(rate), to_ds=True, seq=seq & 0xFFF, retry=again)
+def frame(me, seq, octets, rate, again=False, kind=None):
+    return mac.data(AP, me, AP, wt.payload(seq, octets), wt.nav(rate), to_ds=True, seq=seq & 0xFFF, retry=again, tid=TID.get(kind))
+
+
+class Supply:
+    """The frames of a station's classes: always one more, or one every so many microseconds from a random moment on"""
+
+    def __init__(self, me, kinds, a, seed):
+        dice = random.Random(seed)
+        self.me, self.kinds, self.a = me, kinds, a
+        self.seq = {k: 0 for k in kinds}
+        self.due = {k: dice.uniform(0.2, 1.0) * every for k, every in kinds.items() if every}
+        self.waiting = {k: [] for k in kinds}                           # moments they came
+        self.there = {k: {} for k in kinds}                             # handed over: number -> the moment it came
+        self.late, self.lost = {k: [] for k in kinds}, {k: 0 for k in kinds}      # (us it took; None for one still on its way at the end)
+
+    def next(self):
+        return min(self.due.values(), default=1e9)
+
+    def give(self, now, most):
+        """-> (class, number, frame) for each that can go over now, no more than `most` of a class with the station"""
+        for k, every in self.kinds.items():
+            while every and self.due[k] <= now:
+                self.waiting[k].append(self.due[k])
+                self.due[k] += every
+            while len(self.there[k]) < most and (self.waiting[k] or not every):
+                self.seq[k] += 1
+                self.there[k][self.seq[k]] = self.waiting[k].pop(0) if every else now
+                yield k, self.seq[k], frame(self.me, self.seq[k], self.a.octets, self.a.rate, kind=k)
+
+    def gone(self, k, number, good, now):
+        came = self.there[k].pop(number)
+        if good:
+            self.late[k].append((came, now - came))
+        else:
+            self.lost[k] += 1
+
+    def stuck(self, k):
+        return len(self.waiting[k]) + len(self.there[k])
 
 
 class Ours:
@@ -139,11 +230,41 @@ class Ours:
                 s.put("set cw 15")
 
 
-class Device:
-    """A device under test, its queue kept filled by its host"""
+class Classed:
+    """A station of the reference with access classes, each with frames of its own"""
 
-    def __init__(self, d, name, a):
-        self.name, self.me, self.a, self.d = name, DEVICES[name], a, d
+    def __init__(self, d, name, n, a, kinds):
+        self.name, self.me, self.sent, self.a, self.kinds = name, bytes([2, 0, 0, 0, 1, n]), [], a, kinds
+        self.supply = Supply(self.me, kinds, a, n + 100 * a.seed)
+        self.link = wt.Station(d, self.me, log=os.path.join(d, name + ".log"), label=name)
+        self.link.run(self.script, n)
+
+    def script(self, s, n):
+        s.begin()
+        s.put("set seed %d" % (n + 100 * self.a.seed))
+        s.put("set sharing 1")
+        s.put("set classes 1")
+        ids = {}
+        while True:
+            for k, seq, f in self.supply.give(s.now, 8):
+                s.ids += 1
+                ids[s.ids] = k, seq
+                s.put("tx %d ac%d %d 1 %s" % (s.ids, CLASSES.index(k), self.a.rate, f.hex()))
+            x = s._event(self.supply.next())
+            if isinstance(x, wt.Sent):
+                s.now = max(s.now, x.end)
+                self.sent.append((x.start, x.end))
+                s.note("%10.2f  sends  %s %d, %d slots; %s" % (x.start, *ids[x.id], x.slots, "no ACK" if x.gap is None else "ACK after %.2f us" % x.gap))
+            elif isinstance(x, wt.Done):
+                self.supply.gone(*ids.pop(x.id), x.good, s.now)
+
+
+class Device:
+    """A device under test, its queue kept filled by its host; or, with access classes, a queue for each, as Linux has them"""
+
+    def __init__(self, d, name, a, kinds=None):
+        self.name, self.me, self.a, self.d, self.kinds = name, DEVICES[name], a, d, kinds
+        self.supply = Supply(self.me, kinds, a, DEVICES[name][5] + 100 * a.seed) if kinds else None
         self.told, self.given = {2: 0, 3: 0}, 0
         self.at = d                      # where its simulation runs
         self.link = wt.Link(d, name, os.path.join(d, name + ".log"))
@@ -155,6 +276,16 @@ class Device:
             h.put("host-tx %d %d %s" % (rate, self.given, f[:-4].hex()))
         # what a station sends first: openwifi has its BSSID from it, and its first frame after the start cannot be read
         give(mac.authentication(AP, self.me, AP, 1, wt.nav(6)), 6)
+        ids = {}
+        while self.supply:
+            for k, seq, f in self.supply.give(h.now, self.a.queue):
+                give(f, self.a.rate)
+                ids[self.given] = k, seq
+            t = h.step(min(h.now + 1000.0, self.supply.next()))
+            if t[0] == "host-rx" and t[2] in ("2", "3"):
+                self.told[int(t[2])] += 1
+                if int(t[3]) in ids:
+                    self.supply.gone(*ids.pop(int(t[3])), t[2] == "2", h.now)
         seq, left = 0, 1
         while True:
             while left < self.a.queue:
@@ -181,8 +312,8 @@ class Device:
 
 
 # ---------------------------------------------------------------------------------------------- the bench
-def names(ours, devices):
-    return ["ap"] + ["ours%d" % k for k in range(1, ours + 1)] + devices
+def names(mix):
+    return ["ap"] + list(mix)
 
 
 def bench(who, here, a):
@@ -223,7 +354,7 @@ def jain(x):
 
 
 def account(stations, ap, a, end):
-    data = wt.airtime(a.rate, len(frame(AP, 0, a.octets, a.rate)))
+    data = {plain: wt.airtime(a.rate, len(frame(AP, 0, a.octets, a.rate, kind=None if plain else "be"))) for plain in (True, False)}
     ack = wt.airtime(mac.ack_rate(a.rate), 14)
     span = end - WARM
     air = sorted((s, e, st.name) for st in stations for s, e in st.sent if s < end)
@@ -231,10 +362,10 @@ def account(stations, ap, a, end):
     got = {}
     for r in ap.heard:
         if r.fcs_ok and r.frame.type == mac.DATA and r.start >= WARM:
-            got.setdefault(r.frame.addr2, set()).add(r.frame.seq)
+            got.setdefault(r.frame.addr2, set()).add((None if r.frame.tid is None else mac.CLASS_OF[r.frame.tid & 7], r.frame.seq))
     rows = []
     for st in stations:
-        mine = [(s, e) for s, e in st.sent if WARM <= s < end and e - s > data / 2]
+        mine = [(s, e) for s, e in st.sent if WARM <= s < end and e - s > data[True] / 2]
         same = late = victim = on_ack = 0
         gaps = []
         for s, e in mine:
@@ -252,7 +383,9 @@ def account(stations, ap, a, end):
                 before = [o[1] for o in air if o[1] <= s] + [y for _, y in acks if y <= s]
                 if before:
                     gaps.append(s - max(before))
-        rows.append(dict(name=st.name, good=len(got.get(st.me, ())), sends=len(mine), same=same, late=late, victim=victim, on_ack=on_ack, gaps=gaps,
+        kinds = getattr(st, "kinds", None) or {}
+        rows.append(dict(name=st.name, kinds={k: (every, sum(c == CLASSES.index(k) for c, _ in got.get(st.me, ()))) for k, every in kinds.items()},
+                         supply=getattr(st, "supply", None), good=len(got.get(st.me, ())), sends=len(mine), same=same, late=late, victim=victim, on_ack=on_ack, gaps=gaps,
                          busy=sum(e - s for s, e in mine) / span))
     return rows, data, ack, span
 
@@ -269,29 +402,61 @@ def report(mix, rows, data, ack, span, a):
             "%.1f" % min(r["gaps"]) if r["gaps"] else "-", "%.1f" % statistics.median(r["gaps"]) if r["gaps"] else "-"))
     sends = sum(r["sends"] for r in rows)
     hit = sum(r["same"] + r["late"] + r["victim"] for r in rows) / max(1, sends)
-    n = len(rows)
-    m, dm, c, dc, one = Rules(n, data, ack).expect(span)
+    ours = [r for r in rows if r["name"] not in DEVICES and r["name"] != "greedy"]
+    full = not any(every for r in rows for every, _ in r["kinds"].values())        # nobody ever without a frame
     mbps = a.octets * 8 / span
-    print("    together %d frames, %.1f Mb/s, %.0f%% of the sends in a collision, fairness %.2f; by the rules %d stations: %.0f +- %.0f frames, %.1f Mb/s, %.0f +- %.0f%%" % (
-        total, total * mbps, 100 * hit, jain([r["good"] for r in rows]), n, m, dm, m * mbps, 100 * c, 100 * dc))
-    print("    one of %d equals delivers %d to %d frames (98 of 100 times)%s" % (n, *one, "".join("; %s %d" % (SHOWN.get(r["name"], r["name"]), r["good"]) for r in rows if r["name"][:4] != "ours")))
-    if any(r["name"][:4] != "ours" for r in rows):
+    print("    together %d frames, %.1f Mb/s, %.1f%% of the sends in a collision, fairness %.2f" % (total, total * mbps, 100 * hit, jain([r["good"] for r in rows])))
+    by = {}
+    for r in rows:
+        for k, (every, good) in r["kinds"].items():
+            by.setdefault(k, []).append(good)
+            late = sorted(us for came, us in r["supply"].late[k] if came >= WARM)
+            print("    %-14s %-12s %4d frames%s%s" % (SHOWN.get(r["name"], r["name"]), SPOKEN[k], good, "" if not every else ", one every %.0f us; it took %s" % (
+                every, "-" if not late else "%.0f us in the middle, %.0f at most" % (statistics.median(late), late[-1])),
+                "" if not every else ", %d still there at the end" % r["supply"].stuck(k)) + (", %d given up" % r["supply"].lost[k] if r["supply"].lost[k] else ""))
+    if not full:
         return True
-    ok = abs(total - m) <= 3 * dm + 1 and abs(hit - c) <= 3 * dc + 0.005 and not any(r["late"] or r["on_ack"] for r in rows)
+    # the devices as if they were the reference's
+    rules = Rules([[WAYS[k] for k in CLASSES if k in r["kinds"]] or [PLAIN] for r in rows], data, ack)
+    m, dm, c, dc, each, one = rules.expect(span)
+    print("    by the rules, %d such stations: %.1f +- %.1f frames, %.1f Mb/s, %.1f +- %.1f%%" % (len(rows), m, dm, m * mbps, 100 * c, 100 * dc))
+    off = []
+    if by:
+        by = {k: sum(v) for k, v in by.items()}
+        plain = sum(r["good"] for r in rows if not r["kinds"])
+        for k, got, w in [(SPOKEN[k], by[k], WAYS[k]) for k in CLASSES if k in by] + ([("no class", plain, PLAIN)] if PLAIN in each else []):
+            print("    %-14s all in all %4d frames; by the rules %.1f +- %.1f" % (k, got, *each[w]))
+            if abs(got - each[w][0]) > 3 * each[w][1] + 1:
+                off.append(k)
+    else:
+        print("    one of %d equals delivers %d to %d frames (98 of 100 times)%s" % (len(rows), *one, "".join("; %s %d" % (SHOWN.get(r["name"], r["name"]), r["good"]) for r in rows if r not in ours)))
+    if len(ours) < len(rows):
+        return True
+    ok = abs(total - m) <= 3 * dm + 1 and abs(hit - c) <= 3 * dc + 0.005 and not off and not any(r["late"] or r["on_ack"] for r in rows)
     print("    %s  the reference's stations %s" % (("PASS", "share as the rules have it") if ok else ("FAIL", "do not share as the rules have it")))
     return ok
 
 
 def parse(mix):
-    ours, devices = 0, []
+    """-> name -> its access classes, with the time between two frames of each (0: always one more); None without classes"""
+    plain, classed, devices = 0, {}, {}
     for p in mix.split("+"):
+        m = re.fullmatch(r"(?:(\d*)|(openwifi|wiphy):)((?:vo|vi|be|bk)(?:@\d+)?(?:/(?:vo|vi|be|bk)(?:@\d+)?)*)", p.replace("all", "vo/vi/be/bk"))
         if p.isdigit():
-            ours = int(p)
+            plain += int(p)
         elif (p in DEVICES or p == "greedy") and p not in devices:
-            devices.append(p)
+            devices[p] = None
+        elif m and m[2] not in devices:
+            kinds = {k: int(every or 0) for k, _, every in (x.partition("@") for x in m[3].split("/"))}
+            if m[2]:
+                devices[m[2]] = kinds
+                continue
+            for _ in range(int(m[1] or 1)):
+                n = "".join(kinds)
+                classed["%s%d" % (n, 1 + sum(x.rstrip("0123456789") == n for x in classed))] = kinds
         else:
             raise SystemExit("what is %r in %r?" % (p, mix))
-    return ours, devices
+    return {**{"ours%d" % k: None for k in range(1, plain + 1)}, **classed, **devices}
 
 
 def prepare(a, d, who, here):
@@ -318,9 +483,9 @@ def prepare(a, d, who, here):
 class Run:
     """A run: the scripts, and one simulation (parts None) or one for each of `parts`, name -> its stations"""
 
-    def __init__(self, a, d, ours, devices, parts=None):
+    def __init__(self, a, d, mix, parts=None):
         self.a, self.d, self.parts, self.sims = a, d, parts, len(parts or [1])
-        who = names(ours, devices)
+        who = names(mix)
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
         if parts is None:
@@ -346,8 +511,8 @@ class Run:
         if "ap" in who:
             self.ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
             self.ap.run(self.listen)
-        self.stations = [Ours(d, k, a) for k in range(1, ours + 1) if "ours%d" % k in who] + [
-            Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices if w in who]
+        self.stations = [Device(d, w, a, kinds) if w in DEVICES else Ours(d, 99, a, True) if w == "greedy" else Classed(d, w, k, a, kinds) if kinds else
+                         Ours(d, k, a) for k, (w, kinds) in enumerate(mix.items(), 1) if w in who]
         for n, here in (parts or {}).items():
             for s in self.stations:
                 if s.name in here:
@@ -406,16 +571,16 @@ def lines_until(path, us):
 
 
 def one(a, mix):
-    ours, devices = parse(mix)
-    d = os.path.join(os.path.abspath(a.work), mix.replace("+", "_") + ("" if a.seed == 1 else "_s%d" % a.seed))
-    run, fed = None if a.no_single else Run(a, d, ours, devices), None
+    who = parse(mix)
+    d = os.path.join(os.path.abspath(a.work), re.sub("[^0-9a-z]", "_", mix) + ("" if a.seed == 1 else "_s%d" % a.seed))
+    run, fed = None if a.no_single else Run(a, d, who), None
     if a.fed:
-        who = names(ours, devices)
+        mixed, who = who, names(who)
         if a.fed == "each":
             parts = {w: [w] for w in who}
         else:
             parts = {"house": [w for w in who if w not in DEVICES], **{w: [w] for w in who if w in DEVICES}}
-        fed = Run(a, d + "_fed", ours, devices, parts)
+        fed = Run(a, d + "_fed", mixed, parts)
         fed.start()
     if not run:
         fed.finish()
@@ -470,7 +635,7 @@ def main():
         raise SystemExit("needs --nvc-build (or NB)")
     if not os.path.exists(STATION):
         raise SystemExit("no %s: run make in %s" % (STATION, TESTER_DIR))
-    devices = {w for m in a.mix for w in parse(m)[1]}
+    devices = {w for m in a.mix for w in parse(m)}
     if not a.keep:
         if "wiphy" in devices:           # (empties the directory)
             import wiphy_arena
@@ -486,7 +651,7 @@ def main():
             openwifi_build.build_device(a.hw, a.rx, os.path.join(os.path.abspath(a.work), "build"))
     if len(a.mix) == 1:
         return one(a, a.mix[0])
-    rest = [x for k, v in vars(a).items() if k not in ("mix", "keep") and v is not None for x in ("--" + k.replace("_", "-"), str(v))]
+    rest = [x for k, v in vars(a).items() if k not in ("mix", "keep") and v is not None and v is not False for x in ("--" + k.replace("_", "-"), str(v))]
     runs = [subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), m, "--keep"] + rest, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              universal_newlines=True) for m in a.mix]
     bad = 0

@@ -93,17 +93,19 @@ for granted, and with them 3.4 us for the way there and back (`RADIO`): **the si
 The checks notice when openwifi is upset by its registers (`--write`): no ACK, ACK 3 us late, no CTS, reservations, DIFS or
 carrier sense off, a window of 0, ACKs not heard, another address.
 
-The host stand-in is quicker than a real one: 2 us to an interrupt.  Not looked at: 802.11n and aggregation, 5 GHz, queues of different
-priority, CTS to itself, power saving.
+The host stand-in is quicker than a real one: 2 us to an interrupt.  Not looked at: 802.11n and aggregation, 5 GHz, CTS to itself, power saving.
+
+QoS data goes into the queue of its class (`ow_send`); how they get on is in [`share`](../share/README.md#openwifi-2026-12-31).
 
 ## Before the tester (2026-12-30)
 
 10 m away, through the air of the arena; the joining is done by the tester's scripts, on the board it is Linux's.  It is found
-and joined, and finds and joins, at the first try.  As an access point 17 of 19 steps pass, as a station 15 of 17.
-The same two fail in either part, both known from above:
+and joined, and finds and joins, at the first try.  As an access point 19 of 22 steps pass, as a station 17 of 20.
+The same three fail in either part, the first two known from above, the third since there is a test for it (2026-12-31):
 
     FAIL  ack rate     6 for 12 (12), 6 for 18 (12), 6 for 24 (24), 6 for 36 (24), 6 for 48 (24), 6 for 54 (24) Mb/s: sent for frame (due)
     FAIL  backoff      9 gaps, in slots after DIFS: [0]; 0 to 15 at random
+    FAIL  block ack    QoS data left to a Block Ack: 3 of 3 acknowledged all the same
 
 The same at 3 and 30 m, and with its reference 20 ppm off either way.
 

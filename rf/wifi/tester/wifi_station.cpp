@@ -18,16 +18,21 @@
 //   rx <start> <end> <rate> <dBm> <cfo Hz> <EVM dB> <last symbol dB> <fcs 0|1> <answered 0|1> <hex>
 //   bad <start> <dBm> <why>                       a preamble and no frame
 //   sent <id> <start> <end> <ack start | -1> <ack rate> <slots>
+//   done <id> <0|1> <tries>                       (classes) that is the end of a frame: acknowledged, if it was to be; or given up
 //   host-rx <us> <kind> <rate> <hex>              (host) a frame; kind 2, 3: transmit status, <rate> the cookie
 // Commands:
 //   tx <id> <dcf | us> <rate> <wait for an ACK 0|1> <hex>      dcf: when the rules allow; else at that time
+//   tx <id> ac<0..3> <rate> <wait> <hex>          after "set classes 1": into the queue of voice, video, best effort, background
 //   set me <hex> | ack <0|1> | cts <0|1> | ppm <x> | dbm <x>
 //   set seed <n>            its own dice and noise; without it all stations have the same
 //   set sharing <0|1>       all the rules for a channel with others on it: the window doubles after a frame without an ACK
 //                           (the script sends it again), it waits EIFS after a broken frame, keeps clear for the Duration
 //                           in others' frames, and gives an ACK 45 us to begin.  Off: a tester that looks for late ACKs
 //   set cw <n>              the window for the next frame, 15 to 1023: the script gives up a frame
-//   set fault <name>        misbehave, for the tests of the tests: sifs rate anyone fcs difs slots short deaf
+//   set classes 1           the four access classes of 802.11 (EDCA), with "set sharing 1": each a queue, a window and a count
+//                           of its own; the station sends again by itself, with the Retry bit, 7 times in all
+//   set class <0..3> <AIFSN> <least window> <greatest> <TXOP us>       (they start with the standard's defaults for a station)
+//   set fault <name>        misbehave, for the tests of the tests: sifs rate anyone fcs difs slots short deaf policy
 //   host-tx <rate> <cookie> <hex>                 (host) a frame without its FCS
 //   stop
 #include "../rt/wifi_baseband.h"
@@ -351,6 +356,21 @@ struct Station {
     int scr = 0;
     std::string fault;
 
+    // the access classes
+    struct Flight { Frame f; bool flown; };                             // flown: it was on the air before
+    struct Class {
+        int aifsn, cw_min, cw_max;
+        int64_t txop;                                                   // 0: a frame at a time
+        std::deque<Flight> queue;
+        int cw = 0, slots = 0, tries = 0;
+        int64_t count_from = 0;
+    };
+    Class classes[4] = {{2, 3, 7, 1504 * 20, {}}, {2, 7, 15, 3008 * 20, {}}, {3, 15, 1023, 0, {}}, {7, 15, 1023, 0, {}}};
+    bool by_class = false, eifs = false, was_busy = false;
+    int turn = -1;                                                      // the class that has the channel
+    int64_t burst_at = NEVER, txop_end = 0;
+    static const int TRIES = 7;
+
     Station(const std::string &name, double nf, double hz) : rng(4242), carrier(hz)
     {
         noise_w = 1.380649e-23 * 290 * 20e6 * pow(10, nf / 10);
@@ -365,7 +385,14 @@ struct Station {
         char how[40];
         int id, rate, wait, used = 0;
         if (sscanf(l, "tx %d %39s %d %d %n", &id, how, &rate, &wait, &used) == 4 && used && rate_of(rate)) {
-            if (sharing && strcmp(how, "dcf")) {
+            if (by_class && !strncmp(how, "ac", 2) && how[2] >= '0' && how[2] <= '3') {
+                Class &c = classes[how[2] - '0'];
+                if (c.queue.empty() && !c.slots && (was_busy || turn >= 0))
+                    draw(c);
+                c.queue.push_back({{id, -1.0, rate, wait != 0, unhex(l + used)}, false});
+                return;
+            }
+            if (by_class || (sharing && strcmp(how, "dcf"))) {
                 fprintf(stderr, "wifi_station: Fatal: a station that shares the channel sends when its rules allow\n");
                 exit(1);
             }
@@ -391,7 +418,21 @@ struct Station {
             sharing = atoi(l + 12);
         else if (!strncmp(l, "set cw ", 7))
             cw = atoi(l + 7);
-        else if (!strncmp(l, "set fault ", 10))
+        else if (!strcmp(l, "set classes 1") && sharing) {
+            by_class = true;
+            for (Class &c : classes) {
+                c.cw = c.cw_min;
+                draw(c);
+            }
+        } else if (int64_t v[5]; sscanf(l, "set class %ld %ld %ld %ld %ld", v, v + 1, v + 2, v + 3, v + 4) == 5 && v[0] >= 0 && v[0] < 4 && v[1] >= 2) {
+            Class &c = classes[v[0]];
+            c.aifsn = v[1];
+            c.cw = c.cw_min = v[2];
+            c.cw_max = v[3];
+            c.txop = v[4] * 20;
+            if (by_class)
+                draw(c);
+        } else if (!strncmp(l, "set fault ", 10))
             fault = l + 10;
         else {
             fprintf(stderr, "wifi_station: Fatal: what is \"%.60s\"?\n", l);
@@ -420,6 +461,102 @@ struct Station {
         own = mine;
     }
 
+    // ---- the access classes
+    int random_bits(int mask)
+    {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        return (dice >> 20) & mask;
+    }
+    void draw(Class &c) { c.slots = random_bits(c.cw); }
+    static int64_t aifs(const Class &c) { return SIFS_N + c.aifsn * SLOT_N; }
+    int64_t base(const Class &c, bool broken) const { return std::max(idle_from + aifs(c) + (broken ? EIFS_N - DIFS_N : 0), c.count_from); }
+    static int64_t samples_of(int rate, size_t octets) { return 320 + 80 * (1 + symbols_of(*rate_of(rate), octets)); }
+    static int basic_of(int rate) { return rate >= 24 ? 24 : rate >= 12 ? 12 : 6; }
+
+    // a try of the class's first frame came to nothing, on the air or against a higher class in here
+    void failed(Class &c)
+    {
+        c.cw = std::min(2 * c.cw + 1, c.cw_max);
+        if (++c.tries == TRIES)
+            over(c, false);
+        draw(c);
+    }
+    void over(Class &c, bool good)
+    {
+        char b[60];
+        snprintf(b, sizeof b, "done %d %d %d", c.queue.front().f.id, good, c.tries + good);
+        c.queue.pop_front();
+        c.tries = 0;
+        c.cw = c.cw_min;
+        say(b);
+    }
+    // the exchange has ended at sample `end`
+    void finish_class(bool good, int64_t end)
+    {
+        Class &c = classes[turn];
+        if (good) {
+            over(c, true);
+            if (c.txop && !c.queue.empty()) {                           // the next at once, if it and its ACK still fit
+                const Frame &f = c.queue.front().f;
+                const int64_t next = end + SIFS_N;
+                if (next + samples_of(f.rate, f.psdu.size()) + (f.wait ? SIFS_N + samples_of(basic_of(f.rate), 14) : 0) <= txop_end) {
+                    burst_at = next;
+                    return;
+                }
+            }
+            draw(c);
+        } else {
+            for (Class &o : classes)                                    // the wait for an ACK counts as busy
+                o.count_from = end + aifs(o);
+            failed(c);
+        }
+        turn = -1;
+    }
+    // -> something goes out at t
+    bool send_class(int64_t t, bool busy)
+    {
+        if (burst_at != NEVER) {
+            if (t < burst_at)
+                return false;
+            burst_at = NEVER;
+        } else {
+            if (busy)
+                return false;
+            turn = -1;
+            for (int k = 0; k < 4; k++) {
+                Class &c = classes[k];
+                if (c.queue.empty() || t < base(c, eifs) + c.slots * SLOT_N)
+                    continue;
+                if (turn < 0) {
+                    turn = k;
+                    continue;
+                }
+                failed(c);                                              // as if it had collided
+                c.count_from = t + SLOT_N;
+            }
+            if (turn < 0)
+                return false;
+            txop_end = t + classes[turn].txop;
+        }
+        Class &c = classes[turn];
+        Flight &x = c.queue.front();
+        if (x.flown) {
+            Octets &o = x.f.psdu;
+            o[1] |= 0x08;
+            const uint32_t f = ~FCS.run(~0u, o.data(), o.size() - 4);
+            for (int i = 0; i < 4; i++)
+                o[o.size() - 4 + i] = f >> 8 * i;
+        }
+        x.flown = true;
+        slots_used = c.slots;
+        c.slots = 0;
+        now_sending = x.f;
+        begin(modulate(now_sending.psdu, now_sending.rate, scr++ % 127), t, true);
+        return true;
+    }
+
     // where the count of slots starts
     int64_t base() const { return std::max(idle_from + ifs, count_from); }
 
@@ -428,6 +565,7 @@ struct Station {
         char b[300];
         if (sharing)
             ifs = h.frame && h.fcs ? DIFS_N : EIFS_N;
+        eifs = ifs != DIFS_N;
         if (!h.frame) {
             snprintf(b, sizeof b, "bad %.3f %.1f SIGNAL", h.start / FS, to_dbm(h.power));
             say(b);
@@ -441,7 +579,10 @@ struct Station {
             nav = std::max(nav, h.end + (int64_t)(p[2] | p[3] << 8) * 20);      // (from the last sample, as the 34 us are)
         // the answers that cannot wait: ACK to data and management, CTS to RTS
         const bool control = (type & 0x0C) == 4, rts = type == 0xB4;
-        if (to_me && h.octets >= (rts ? 20 : 28) && ((!control && ack_on) || (rts && cts_on))) {
+        // QoS data says how it is to be acknowledged: only "normal" asks for an ACK (No Ack, Block Ack: none)
+        const int control_at = (p[1] & 3) == 3 ? 30 : 24;
+        const bool unasked = (type & 0x8C) == 0x88 && h.octets > control_at && (p[control_at] >> 5 & 3) && fault != "policy";
+        if (to_me && !unasked && h.octets >= (rts ? 20 : 28) && ((!control && ack_on) || (rts && cts_on))) {
             Octets a = {uint8_t(rts ? 0xC4 : 0xD4), 0, 0, 0};
             const int basic = fault == "rate" ? 6 : h.rate >= 24 ? 24 : h.rate >= 12 ? 12 : 6;
             if (rts) {
@@ -462,21 +603,23 @@ struct Station {
         snprintf(b, sizeof b, "rx %.3f %.3f %d %.2f %.0f %.1f %.1f %d %d ", h.start / FS, h.end / FS, h.rate, to_dbm(h.power), h.cfo, h.evm,
                  h.last, h.fcs, answered);
         if (ack_until != NEVER && type == 0xD4 && to_me)
-            finish(h.start / FS, h.rate);
+            finish(h.start / FS, h.rate, h.end);
         say(b + (x.empty() ? "-" : x));
     }
 
-    void finish(double ack, int rate)
+    void finish(double ack, int rate, int64_t end)
     {
         char b[160];
         ack_until = NEVER;
-        if (sharing && now_sending.wait) {
+        if (sharing && now_sending.wait && !by_class) {
             cw = ack >= 0 ? 15 : std::min(2 * cw + 1, 1023);
             if (ack < 0)
                 count_from = rx.n;
         }
         snprintf(b, sizeof b, "sent %d %.3f %.3f %.3f %d %d", now_sending.id, sent_from / FS, sent_to / FS, ack, rate, slots_used);
         say(b);
+        if (by_class)
+            finish_class(ack >= 0 || !now_sending.wait, end);
     }
 
     // The sample of instant m has come (sqrt W).  -> for instant m + 1: 0 nothing, 1 a block of 64 to send, 2 silence from there on, 3 stop
@@ -504,19 +647,25 @@ struct Station {
                 const int64_t gone = (m - base()) / SLOT_N;
                 slots = slots > gone ? slots - gone : 0;
             }
+            if (by_class)                                               // a slot is taken off as it begins, not when it is over
+                for (Class &c : classes)
+                    if (c.slots > 0 && base(c, eifs) <= m)
+                        c.slots = std::max<int64_t>(0, c.slots - 1 - (m - base(c, eifs)) / SLOT_N);
             idle_from = m + 1;
         }
+        was_busy = busy;
         if (m + 1 == out_to && own) {
             sent_from = out_from;
             sent_to = out_to;
             ifs = DIFS_N;
+            eifs = false;
             if (now_sending.wait)
                 ack_until = out_to + (sharing ? ACK_TIMEOUT_N : ACK_WAIT_N);
             else
-                finish(-1, 0);
+                finish(-1, 0, m + 1);
         }
         if (ack_until != NEVER && m >= ack_until && rx.state == Demodulator::SEARCH)
-            finish(-1, 0);
+            finish(-1, 0, m + 1);
         if (m + 1 >= talk.until * FS && !talk.stopped) {
             char b[40];
             snprintf(b, sizeof b, "timer %.3f", (m + 1) / FS);
@@ -540,6 +689,8 @@ struct Station {
             begin(answer, t, false);
             return 1;
         }
+        if (by_class && answer_at == NEVER && ack_until == NEVER && send_class(t, busy))
+            return 1;
         if (!queue.empty() && answer_at == NEVER && ack_until == NEVER) {
             const Frame &f = queue.front();
             bool go;
@@ -574,12 +725,21 @@ struct Station {
             return std::max(t, block);                                  // the next block, or the silence after the last
         if (answer_at != NEVER)
             return std::max(t, answer_at);
+        if (burst_at != NEVER)
+            return std::max(t, burst_at);
         const bool hearing = rx.state != Demodulator::SEARCH;
         const int64_t answer = t + SIFS_N - 40;                         // to a frame that ends now, at the earliest
         const int64_t clear = std::max(idle_from + DIFS_N, count_from); // (EIFS is off as soon as a good frame is heard)
         int64_t own;
         if (ack_until != NEVER)
             own = hearing ? answer : ack_until;
+        else if (by_class) {
+            own = NEVER;
+            for (const Class &c : classes) {
+                const int64_t from = base(c, false);
+                own = std::min(own, !c.queue.empty() ? from + c.slots * SLOT_N : std::max(from, hearing ? t : (int64_t)std::min(talk.until * FS, 1e15) - 1));
+            }
+        }
         else if (!queue.empty())
             own = clear + (slots > 0 ? slots * SLOT_N : 0);
         else                                                            // the script may think of something at its next event

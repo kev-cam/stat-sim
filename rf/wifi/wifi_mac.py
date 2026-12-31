@@ -37,6 +37,13 @@ NAMES = {(MGMT, ASSOC_REQ): "association request", (MGMT, ASSOC_RESP): "associat
          (CTRL, RTS): "RTS", (CTRL, CTS): "CTS", (CTRL, ACK): "ACK",
          (DATA, DATA_DATA): "data", (DATA, DATA_NULL): "null", (DATA, DATA_QOS): "QoS data"}
 
+# QoS control: how the frame is to be acknowledged (bits 5 and 6), the access class of each user priority
+NORMAL_ACK, NO_ACK, NO_EXPLICIT_ACK, BLOCK_ACK = 0, 1, 2, 3
+VOICE, VIDEO, BEST_EFFORT, BACKGROUND = 0, 1, 2, 3
+CLASS_OF = (BEST_EFFORT, BACKGROUND, BACKGROUND, BEST_EFFORT, VIDEO, VIDEO, VOICE, VOICE)
+
+VOICE_TID = 6
+
 # frame control flags (second octet)
 TO_DS, FROM_DS, MORE_FRAG, RETRY, PWR_MGT, MORE_DATA, PROTECTED, ORDER = (1 << i for i in range(8))
 
@@ -161,9 +168,10 @@ def association_response(bssid, sta, aid, duration, status=0, seq=0, rates=OFDM_
     return finish(header(MGMT, ASSOC_RESP, sta, bssid, bssid, duration=duration, seq=seq), body)
 
 
-def data(to, frm, bssid, payload, duration, to_ds=False, from_ds=False, seq=0, retry=False):
+def data(to, frm, bssid, payload, duration, to_ds=False, from_ds=False, seq=0, retry=False, tid=None, policy=NORMAL_ACK):
     """A data frame; the three addresses are placed by the To DS and From DS bits (receiver, transmitter,
-    then the third: BSSID, source or destination)."""
+    then the third: BSSID, source or destination).  tid: a QoS data frame of that traffic identifier (0 to 7, the
+    user priority), with an ACK policy."""
     flags = (TO_DS if to_ds else 0) | (FROM_DS if from_ds else 0) | (RETRY if retry else 0)
     if to_ds and not from_ds:            # station to access point: BSSID, source, destination
         a = (bssid, frm, to)
@@ -171,6 +179,8 @@ def data(to, frm, bssid, payload, duration, to_ds=False, from_ds=False, seq=0, r
         a = (to, bssid, frm)
     else:
         a = (to, frm, bssid)
+    if tid is not None:
+        return finish(header(DATA, DATA_QOS, a[0], a[1], a[2], duration=duration, seq=seq, flags=flags) + struct.pack("<H", tid | policy << 5), payload)
     return finish(header(DATA, DATA_DATA, a[0], a[1], a[2], duration=duration, seq=seq, flags=flags), payload)
 
 
@@ -190,7 +200,7 @@ class Frame:
         self.type = self.subtype = self.flags = None
         self.duration = 0
         self.addr1 = self.addr2 = self.addr3 = None
-        self.seq = self.frag = None
+        self.seq = self.frag = self.tid = self.policy = None
         self.body = b""
         self.elements = {}
         self.fixed = {}
@@ -212,6 +222,7 @@ class Frame:
         self.frag, self.seq = sc & 0xF, sc >> 4
         at = 24 + (6 if (self.flags & TO_DS and self.flags & FROM_DS) else 0)
         if self.type == DATA and self.subtype & 8:
+            self.tid, self.policy = b[at] & 15, b[at] >> 5 & 3
             at += 2                      # QoS control
         self.body = b[at:-4]
         if self.type == MGMT:
@@ -284,6 +295,8 @@ def check(verbose=True):
     d = Frame(data(ap, sta, ap, llc_snap(0x0800, b"payload"), 44, to_ds=True, seq=6))
     say(d.ok and d.name == "data" and d.addr1 == ap and d.addr2 == sta and d.addr3 == ap and d.flags & TO_DS
         and d.body.endswith(b"payload"), "data frame to the access point", repr(d))
+    q = Frame(data(ap, sta, ap, llc_snap(0x0800, b"payload"), 44, to_ds=True, seq=6, tid=6, policy=NO_ACK))
+    say(q.ok and q.name == "QoS data" and q.tid == 6 and q.policy == NO_ACK and q.body == d.body and d.tid is None, "the same as QoS data, voice, No Ack", repr(q))
     bad = bytearray(d.octets)
     bad[30] ^= 1
     say(not Frame(bad).ok, "a flipped bit fails the FCS")
