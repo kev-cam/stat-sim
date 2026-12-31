@@ -88,6 +88,19 @@ silence at any time; a station of the reference knows its next block, the time i
 has to wait, and that no frame it might yet hear is answered in less than 16 us.  They say so (`arena_promise` in
 nvc's `arena_pkg`), and the others run on until then.  A promise changes no value, and one that is broken stops the run.
 
+On two machines, each with its own checkout and builds (nvc at 0e5284e3d or later):
+
+    vendor$  share.py ... 3+openwifi+wiphy --fed devices --here wiphy --no-single --listen 192.0.2.7:7600
+    house$   share.py ... 3+openwifi+wiphy --fed devices --here house,openwifi --join 192.0.2.7:7600
+
+Mix, seed and times have to be the same on both.  Who listens has to be reachable from the other; the other may be
+behind a NAT if its simulations come first in the order house, then the devices as in the mix.  Without `--no-single` a side
+also runs everything as one simulation and compares its logs, for which it needs all the designs.
+
+3, openwifi and bladeRF-wiphy for 12 ms, seed 31, with bladeRF-wiphy on a laptop with an i9-12900H and the rest in WSL on a Threadripper
+5955WX, wired: 87 s, against 111 s in three simulations and 133 to 142 s in one on the latter alone.  bladeRF-wiphy waited 0.2 s of that for the
+others.  All logs are those of the one simulation, the 111314 lines at bladeRF-wiphy's converters too.
+
 What it cannot do is to go faster than the slowest: with bladeRF-wiphy nearly all the work is in the one design.
 
 ## Limits

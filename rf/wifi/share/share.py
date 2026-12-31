@@ -18,7 +18,10 @@ into a channel that had been busy for longer than it takes to hear that.  A run 
 held against a model of the rules by themselves (class Rules), which shares no code with the stations.
 
 --fed: the same again with each device in a simulation of its own (devices), or every station (each), joined in the arena,
-beside the one simulation; every log of the two has to be the same.
+beside the one simulation; every log of the two has to be the same.  On two machines, each with the same arguments and
+--here with the simulations it is to run: one has the arena's meeting point (--listen HOST:PORT), the other goes there
+(--join HOST:PORT).  Each compares its own logs with its own run as one simulation, or does without that
+(--no-single: it needs no other's design then).  "house" is the reference's.
 """
 import argparse
 import os
@@ -316,7 +319,7 @@ class Run:
     """A run: the scripts, and one simulation (parts None) or one for each of `parts`, name -> its stations"""
 
     def __init__(self, a, d, ours, devices, parts=None):
-        self.a, self.d, self.parts = a, d, parts
+        self.a, self.d, self.parts, self.sims = a, d, parts, len(parts or [1])
         who = names(ours, devices)
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
@@ -325,16 +328,26 @@ class Run:
         else:
             sims = []
             for n, here in parts.items():
+                if a.here and n not in a.here:
+                    sims.append({"name": n, "bands": ["wifi20_td"]})
+                    continue
                 sd = os.path.join(d, n)
                 t, cmd = prepare(a, sd, who, here)
                 sims.append({"name": n, "cwd": sd, "gen": os.path.join(sd, "gen"), "cmd": cmd})
             with open(os.path.join(d, "federation.json"), "w") as f:
-                json.dump({"arenas": {"lab": {"vlan": "rf-lab"}}, "bands": {"wifi20_td": "lab"}, "simulations": sims}, f, indent=1)
+                json.dump({"arenas": {"lab": {"listen": a.listen or a.join} if a.here else {"vlan": "rf-lab"}}, "bands": {"wifi20_td": "lab"}, "simulations": sims}, f, indent=1)
             self.cmd = [sys.executable, os.path.join(t.sv, "arena_ctl.py"), "run", "federation.json", "--logdir", os.path.join(d, "logs")]
+            if a.here:
+                self.cmd += ["--here", ",".join(a.here)] + (["--join"] if a.join else [])
+                parts = self.parts = {n: h for n, h in parts.items() if n in a.here}
+                who = [w for h in parts.values() for w in h]
         self.env = dict(t.env, WIFI_TESTER_DIR=d)
-        self.ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
-        self.ap.run(self.listen)
-        self.stations = [Ours(d, k, a) for k in range(1, ours + 1)] + [Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices]
+        self.ap = None
+        if "ap" in who:
+            self.ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
+            self.ap.run(self.listen)
+        self.stations = [Ours(d, k, a) for k in range(1, ours + 1) if "ours%d" % k in who] + [
+            Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices if w in who]
         for n, here in (parts or {}).items():
             for s in self.stations:
                 if s.name in here:
@@ -361,7 +374,7 @@ class Run:
         self.watch.join()
         rc = self.proc.returncode
         self.out.close()
-        for l in [self.ap] + [s.link for s in self.stations]:
+        for l in ([self.ap] if self.ap else []) + [s.link for s in self.stations]:
             l.thread.join(5)
             l.log.close()
             if l.error:
@@ -371,7 +384,7 @@ class Run:
 
     def logs(self):
         """What the run left: name -> file"""
-        f = {"ap.log": os.path.join(self.d, "ap.log")}
+        f = {"ap.log": os.path.join(self.d, "ap.log")} if self.ap else {}
         for s in self.stations:
             f[s.name + ".log"] = os.path.join(self.d, s.name + ".log")
             if isinstance(s, Device):
@@ -395,7 +408,7 @@ def lines_until(path, us):
 def one(a, mix):
     ours, devices = parse(mix)
     d = os.path.join(os.path.abspath(a.work), mix.replace("+", "_") + ("" if a.seed == 1 else "_s%d" % a.seed))
-    run, fed = Run(a, d, ours, devices), None
+    run, fed = None if a.no_single else Run(a, d, ours, devices), None
     if a.fed:
         who = names(ours, devices)
         if a.fed == "each":
@@ -404,6 +417,10 @@ def one(a, mix):
             parts = {"house": [w for w in who if w not in DEVICES], **{w: [w] for w in who if w in DEVICES}}
         fed = Run(a, d + "_fed", ours, devices, parts)
         fed.start()
+    if not run:
+        fed.finish()
+        print("  %s, %s: %s (%.0f s)" % (mix, ", ".join(fed.parts), " ".join(sorted(fed.logs().values())), fed.took), flush=True)
+        return 0
     run.start()
     run.finish()
     ok = report(mix, *account(run.stations, run.ap, a, run.ap.now), a)
@@ -414,9 +431,9 @@ def one(a, mix):
     if fed:
         fed.finish()
         x, y = run.logs(), fed.logs()
-        n = {k: (lines_until(x[k], a.ms * 1000 - 500), lines_until(y[k], a.ms * 1000 - 500)) for k in x}
+        n = {k: (lines_until(x[k], a.ms * 1000 - 500), lines_until(y[k], a.ms * 1000 - 500)) for k in y}
         differ = [k for k, (p, q) in n.items() if p != q]
-        print("    %s  federated, %d simulations: %s (%.0f s)" % ("FAIL" if differ else "PASS", len(fed.parts), "DIFFERENT: " + ", ".join(
+        print("    %s  federated, %d simulations: %s (%.0f s)" % ("FAIL" if differ else "PASS", fed.sims, "DIFFERENT: " + ", ".join(
             "%s from line %d" % (k, next((i for i, (u, v) in enumerate(zip(*n[k])) if u != v), min(map(len, n[k]))) + 1) for k in differ) if differ else
             "%d logs the same, %d lines" % (len(n), sum(len(p) for p, _ in n.values())), fed.took), flush=True)
         ok = ok and not differ
@@ -440,7 +457,15 @@ def main():
     ap.add_argument("--queue", type=int, default=3, help="frames a device's host keeps with it")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--fed", choices=("devices", "each"), help="also with a simulation for each device, or for each station")
+    ap.add_argument("--here", type=lambda v: v.split(","), help="of those, the simulations on this machine")
+    ap.add_argument("--listen", metavar="HOST:PORT", help="with --here: the arena meets here")
+    ap.add_argument("--join", metavar="HOST:PORT", help="with --here: the arena meets there")
+    ap.add_argument("--no-single", action="store_true", help="with --here: not as one simulation too")
     a = ap.parse_args()
+    if a.no_single and not a.here:
+        ap.error("--no-single needs --here")
+    if a.here and not (a.fed and len(a.mix) == 1 and bool(a.listen) != bool(a.join)):
+        ap.error("--here needs --fed, one mix, and --listen or --join")
     if not a.nvc_build:
         raise SystemExit("needs --nvc-build (or NB)")
     if not os.path.exists(STATION):
