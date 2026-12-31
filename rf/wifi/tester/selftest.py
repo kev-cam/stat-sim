@@ -37,13 +37,13 @@ WPA_FAULTS = {("ap", "badmic"): {"passphrase"}, ("client", "badmic"): {"passphra
 
 
 def one(a, part, fault, wpa):
-    d = os.path.join(os.path.abspath(a.work), ("wpa_" if wpa else "") + part + ("_" + fault if fault else ""))
+    d = os.path.join(os.path.abspath(a.work), ("linux_" if a.linux else "") + ("wpa_" if wpa else "") + part + ("_" + fault if fault else ""))
     os.makedirs(d, exist_ok=True)
     tool = wifi_air_check.Tool(a.nvc_build, a.work)
-    tool.generate(d, dict(metres="%.3f" % a.metres))
+    tool.generate(d, dict(metres="%.3f" % a.metres, run_time="400 ms" if a.linux else "200 ms"))
     cmd = tool.nvc + ["-r", "--load=%s,%s" % (os.path.join(tool.nb, "lib", "sv2vhdl", "libarena.so"), os.path.join(HERE, "libwifi_station.so")),
                       "resolved_wifi_selftest"]
-    return wt.run_tests(d, cmd, tool.env, part, TESTER, wt.StationHost(d, DEVICE, 0.0, a.ppm, fault), 2437e6, metres=a.metres, wpa=WPA if wpa else None)
+    return wt.run_tests(d, cmd, tool.env, part, TESTER, wt.StationHost(d, DEVICE, 0.0, a.ppm, fault), 2437e6, metres=a.metres, wpa=WPA if wpa else None, linux=a.linux and (a.linux, a.tools, a.root))
 
 
 def main():
@@ -53,6 +53,9 @@ def main():
     ap.add_argument("--metres", type=float, default=10.0)
     ap.add_argument("--ppm", type=float, default=12.0)
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--linux", metavar="KERNEL", help="Linux as the device's software: a kernel of linux_host.py build")
+    ap.add_argument("--tools", help="with --linux: where hostapd, wpa_supplicant and iw are, if not in the usual places")
+    ap.add_argument("--root", metavar="DIR", help="with --linux: another system's files, such as a router's; hostapd or wpa_supplicant from there")
     ap.add_argument("--one", nargs=3, metavar=("PART", "FAULT", "NET"), help="a single run, FAULT or none, on a network that is open or wpa2")
     a = ap.parse_args()
     if a.one:
@@ -64,8 +67,11 @@ def main():
         if fault:
             print("%s: %s" % (fault, "found by: " + ", ".join(sorted(failed)) if failed else "NOT FOUND"))
         return 0 if ((WPA_FAULTS[part, fault] if wpa else FAULTS[fault]) <= failed if fault else not failed) else 1
+    base_linux = ["--linux", a.linux] + (["--tools", a.tools] if a.tools else []) + (["--root", a.root] if a.root else []) if a.linux else []
     todo = [(p, "none", n) for n in ("open", "wpa2") for p in ("ap", "client")] + [("ap", f, "open") for f in FAULTS] + [(p, f, "wpa2") for p, f in WPA_FAULTS]
-    base = [sys.executable, "-B", os.path.abspath(__file__), "--nvc-build", a.nvc_build, "--work", a.work, "--metres", str(a.metres), "--ppm", str(a.ppm)]
+    if a.linux:                          # its own radio with Linux behind it: only what ought to pass
+        todo = [t for t in todo if t[1] == "none"]
+    base = [sys.executable, "-B", os.path.abspath(__file__), "--nvc-build", a.nvc_build, "--work", a.work, "--metres", str(a.metres), "--ppm", str(a.ppm)] + base_linux
     bad, running = 0, []
     while todo or running:
         while todo and len(running) < a.jobs:

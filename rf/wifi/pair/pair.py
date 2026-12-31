@@ -49,18 +49,15 @@ class Host(wt.DeviceHost):
     """A device's software; keeps what it was given to send"""
 
     def __init__(self, where, name):
-        self.given = {}
-        wt.Link.__init__(self, where, name, os.path.join(where, name + ".log"))
-        self.me = MAC[name]
-        self.seq = self.cookie = self.twice = 0
-        self.status, self.last, self.got = {}, {}, []
+        super().__init__(where, MAC[name], name)
+        self.given, self.got = {}, []
 
     def send(self, frame, rate, keys=None):
-        super().send(frame, rate, keys)
-        self.given[self.cookie] = mac.Frame(frame)
+        self.given[self.cookie + 1] = mac.Frame(frame)
+        return super().send(frame, rate, keys)
 
-    def wait(self, until):
-        r = super().wait(until)
+    def wait(self, until, eager=False):
+        r = super().wait(until, eager)
         if r and r[1].ok and r[1].type == mac.DATA:
             self.got.append(r[1])
         return r

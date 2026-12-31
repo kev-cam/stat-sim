@@ -15,6 +15,7 @@ Needs an nvc at 322dbb5e3 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg
 |---|---|
 | antenna's side, called every 50 ns | `wifi_tester.vhd` |
 | radio, and the MAC that cannot wait: ACK, CTS, carrier sense, backoff | `wifi_station.cpp`, on `../rt/wifi_baseband.h` |
+| Linux in the place of such software | `linux_host.py`, `wifi_echo.c` |
 | scripts: the tests, and an access point's and a station's software for a device without its own | `wifi_tester.py` |
 
 The simulation stands still while a script thinks, so scripts are read from top to bottom ("send, wait for") and a run
@@ -51,9 +52,43 @@ encryption, and
 | message 3 | (stations) again, late: the packet numbers must go on (the KRACK attack) |
 | its frames | every protected frame opens, packet numbers rise, a retry is the same frame |
 
-bladeRF-wiphy and openwifi leave all of WPA2 to Linux, and here that is our stand-in (`AccessPoint`, `Client`).  Of a
-device like that these steps show that its radio passes protected frames unharmed; that keys are handled as they should be
-they show of our software only, not of Linux's.
+bladeRF-wiphy and openwifi leave all of WPA2 to Linux.  With our stand-in (`AccessPoint`, `Client`) these steps show that
+the radio passes protected frames unharmed, but of the handling of the keys only that ours is right.  For the rest there is
+Linux itself:
+
+## Linux as the device's software
+
+`--linux KERNEL` (here, in `../openwifi/openwifi_tester.py` and `../wiphy/wiphy_tester.py`) puts the kernel's mac80211 with
+hostapd or wpa_supplicant in the place of our scripts: `linux_host.py`.
+
+    python3 linux_host.py build --source linux-6.18.2           an unpacked kernel; a minute or so with 32 processors
+    python3 linux_host.py try --kernel linux-6.18.2/linux --work DIR
+    NB=... python3 selftest.py --work DIR --linux linux-6.18.2/linux [--tools DIR:DIR]
+
+It needs hostapd, wpa_supplicant and iw (2.11 here), installed or unpacked anywhere.  `LINUX_HOST_DEBUG=-dd` has them say all
+they can, in `linux.console`.
+
+- The kernel is User Mode Linux: a program, no privileges.  In its time-travel mode its clock is ours, and computing takes no
+  time.  hostapd beacons every 15.360 ms to the microsecond; a second of its time by itself takes 0.1 s.
+- Its radio is `mac80211_hwsim` on a virtio device whose other end is `linux_host.py`.  Each frame goes to the device under
+  test and Linux hears whether it was acknowledged.  Rates of 802.11b go out at 6 Mb/s, as in openwifi's driver.
+- Linux has its own ways, and the tester takes them: it chooses the rates of its data; hostapd beacons every 15 units at
+  least, takes no second answer to the same message 1 (the tester joins again) and repeats message 3 after 100 ms.
+  A run is some 80 to 230 ms long for that.
+- Not in it: the driver of the device.  `mac80211_hwsim` stands where openwifi's `sdr.c` would be.
+- Its random numbers are its own: nonces and keys differ from run to run.
+
+`--root DIR` takes hostapd or wpa_supplicant from another system's files, on this same kernel.  Tried with **DD-WRT**, the
+x86-64 "public" build r67205 of 2026-12-31, whose programs (one, `wpad`, v2.12-devel) carry patches of its own:
+
+    unsquashfs -d root root.sqsh        the squashfs inside dd-wrt_x64-webupgrade_public_serial.bin (find `hsqs`)
+    NB=... python3 selftest.py --work DIR --linux KERNEL --tools DIRS --root root
+
+With the reference everything passes; openwifi and bladeRF-wiphy (this one tried on WPA2 only) show the faults they show anyway.
+Its hostapd refuses a configuration that has only `channel`; it wants `frequency` in MHz too, and gets it.  Of DD-WRT this is the
+program that speaks 802.11, and no more: the configuration is ours, not what its web pages would make of the router's settings,
+and kernel, mac80211 and driver are not its own (6.12 there).  Routers with Broadcom's radio run Broadcom's driver and are
+another matter altogether.
 
 Use it within some 60 m at 0 dBm: further off the link itself loses the fast rates, and the tests say so as failures.
 
@@ -82,7 +117,8 @@ As a station (9 other steps pass):
     FAIL  last symbol  missing in frames of 34 octets at 6 Mb/s, 52 octets at 6 Mb/s, 136 octets at 6 Mb/s, 139 octets at 6 Mb/s
 
 These are the faults that `../wiphy` found with frames made beforehand (../README.md), by one command.  On a WPA2 network (`--wpa`, 2026-12-31) both
-parts join and pass the steps on the keys; nothing else fails than without.  New: a counter
+parts join and pass the steps on the keys; nothing else fails than without.  With Linux behind it (`--linux`), open and WPA2, it is
+the same list again.  New: a counter
 in `wlan_modulator.vhd` that stops a simulator at the 631st OFDM symbol sent (harmless in hardware; `wiphy_build.py`
 mends its copy).
 

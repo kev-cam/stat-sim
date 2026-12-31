@@ -113,6 +113,11 @@ On a WPA2 network (`--wpa`, 2026-12-31) it is the same three and no other, in ei
 knows of keys: Linux does all of it, here the tester's scripts.  Its radio passes 1552 octets, a full packet under CCMP, both ways,
 acknowledges what is protected as anything else, and its retries still open.
 
+With Linux itself (`--linux`, see [`../tester`](../tester/README.md#linux-as-the-devices-software)): hostapd 2.11 and wpa_supplicant 2.11
+on the mac80211 of Linux 6.18, open and WPA2, in either part.  The same three fail, everything else passes, the KRACK step among
+it.  The first frame is lost, as said above: hostapd's first beacon, or the station's probe request (it then joins by the beacon).
+DD-WRT's hostapd and wpa_supplicant in their place (`--root`): the same.
+
 - **ack time passes, 15.8 to 15.9 us, but proves nothing**: the radio model puts a sample on the air 3.2 us after the converter, for
   reasons of its own, and that happens to be near the 3.4 us openwifi's settings leave for a board.
 - **At 1 m** (-40 dBm) it hears nothing, at 2 m not everything.  The gain control takes three or four steps then, up to 3.2 of the short
