@@ -407,7 +407,7 @@ def opened(h, f, keys, wpa):
         return None
 
 
-def AccessPoint(h, interval_tu, channel, wpa=None):
+def AccessPoint(h, interval_tu, channel, wpa=None, then=None):
     """The software of an access point: beacons, answers probes, authenticates and associates anybody, returns data;
     passes on what is for all.  wpa: the passphrase of a WPA2 network."""
     next_beacon = 60.0
@@ -442,6 +442,8 @@ def AccessPoint(h, interval_tu, channel, wpa=None):
             h.send(mac.association_response(h.me, f.addr2, 1, nav(6), 0, h.next_seq(), capability=cap), 6)
             if wpa:
                 message(f.addr2)
+            elif then:                                    # as a Client's: goes on with then(h, station), and beacons no more
+                return then(h, f.addr2)
         elif f.type == mac.DATA and f.subtype == mac.DATA_DATA and f.addr2 in joined:
             m = joined[f.addr2]
             f = opened(h, f, m.keys, wpa)

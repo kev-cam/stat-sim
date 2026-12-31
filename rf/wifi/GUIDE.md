@@ -145,7 +145,7 @@ These go with both testers, and can be combined:
 hostapd or wpa_supplicant: [`tester/README.md`](tester/README.md#linux-as-the-devices-software) has how to build it.  openwifi can also run
 its own Linux driver: [`openwifi/README.md`](openwifi/README.md#with-its-own-driver-2026-12-31).
 
-**More than one device.**  [`pair`](pair/README.md) puts two designs on the air together, [`share`](share/README.md) several stations on a
+**More than one device.**  [`pair`](pair/README.md) puts two designs on the air together, openwifi with its own Linux driver if you like, [`share`](share/README.md) several stations on a
 full channel.
 
 ## 6. Test your own design

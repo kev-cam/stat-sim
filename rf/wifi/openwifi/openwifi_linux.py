@@ -36,13 +36,14 @@ NAME = ["tx_intf", "openofdm_tx", "rx_intf", "openofdm_rx", "xpu"]
 
 
 class Board(linux_host.Linux):
-    """Linux with openwifi's driver.  h: the Link to the simulated blocks; it has the word whenever this runs."""
+    """Linux with openwifi's driver.  h: the Link to the simulated blocks; it has the word whenever this runs.  If it has a method
+    sends(key, frame), told(key, acknowledged) or gets(frame), it hears of the driver's frames; keys come again after 64."""
 
     def __init__(self, h, kernel, init, trace=False):
         path = os.path.join(h.where, "board.sock")
         if os.path.exists(path):
             os.unlink(path)
-        self.h, self.trace, self.events, self.bus, self.wake, self.size = h, trace, [], None, None, 0
+        self.h, self.trace, self.events, self.bus, self.wake, self.size, self.key, self.done = h, trace, [], None, None, 0, None, None
         self.gate = socket.socket(socket.AF_UNIX)
         self.gate.bind(path)
         self.gate.listen(2)
@@ -69,16 +70,25 @@ class Board(linux_host.Linux):
             if op == WRITE:
                 if (block, reg) == (0, 17):                # of the frame to come: its octets, without the FCS
                     self.size = value & 0xFFF
+                elif (block, reg) == (0, 8):               # its class and its place in the driver's ring
+                    self.key = value >> 18 & 3, value >> 20 & 63
                 self.h.put("w %x %x %x" % (BLOCK[block], reg, value))
             else:
                 self.h.put("r %x %x" % (BLOCK[block], reg))
                 t = self.h.said()
                 v = int(t[2], 16)
+                if (block, reg) == (0, 22):                # what became of one: which (all ones: no more), then whether
+                    self.done = (v >> 17 & 3, v >> 5 & 63) if v != 0xFFFFFFFF else None
+                elif (block, reg) == (0, 24) and self.done and hasattr(self.h, "told"):
+                    self.h.told(self.done, bool(v & 1))
             if self.trace:
                 self.h.note("%10.2f  %-5s %s %d %08x" % (self.h.now, "write" if op == WRITE else "read", NAME[block], reg, value if op == WRITE else v))
         elif op == SEND:
             self.h.put("t " + octets.hex())
-            self.h.note("%10.2f  the driver sends %r" % (self.h.now, mac.Frame(mac.finish(octets[:self.size]))))
+            f = mac.Frame(mac.finish(octets[:self.size]))
+            self.h.note("%10.2f  the driver sends %r" % (self.h.now, f))
+            if hasattr(self.h, "sends"):
+                self.h.sends(self.key, f)
             self.frames.append(octets)
         elif op == EVENTS and self.events:
             v, a, back = self.events.pop(0)
@@ -130,7 +140,11 @@ def on_driver(h, part, me, ssid, channel, beacon, wpa, kernel, tools=None, root=
                 x.events.append((2, 0, bytes.fromhex(t[2])))
                 o = x.events[-1][2]
                 n = struct.unpack_from("<H", o, 12)[0]
-                h.note("%10.2f  the driver gets %r, %d octets, %s" % (h.now, mac.Frame(o[16:16 + n]), n, "good" if n and len(o) >= 16 + n and o[15 + n] & 0x80 else "FCS wrong"))
+                good = n and len(o) >= 16 + n and o[15 + n] & 0x80
+                f = mac.Frame(mac.finish(o[16:12 + n]) if good else o[16:16 + n])         # (good: said in the last octet of the FCS)
+                h.note("%10.2f  the driver gets %r, %d octets, %s" % (h.now, f, n, "good" if good else "FCS wrong"))
+                if good and hasattr(h, "gets"):
+                    h.gets(f)
             elif t[0] == "irq":
                 x.events.append((1, int(t[2]), b""))
                 while x.run(base + int(h.now * 1000)):
