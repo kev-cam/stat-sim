@@ -1,5 +1,7 @@
 # Wi-Fi (802.11 OFDM): a reference, and an outside modem under test
 
+New here, or with a design to test?  Start with the [guide](GUIDE.md).
+
 A start on doing for Wi-Fi what [`../cc2652r`](../cc2652r/README.md) does for Bluetooth LE: a
 reference for the physical layer and the MAC frames, written from the standard, and somebody else's
 modem run in nvc and judged against it.  The modem is Nuand's bladeRF-wiphy, an 802.11a/g modem in

@@ -111,7 +111,7 @@ struct Device {
         samples = 0;
     }
 
-    void start(const uint8_t *mac, int mhz)
+    void blocks()
     {
         const uint32_t longest = 1700;
         // rx_intf.c
@@ -175,6 +175,14 @@ struct Device {
         write(XPU, 16, top);
         write(XPU, 17, top);
         write(XPU, 5, longest << 16 | 2);
+    }
+
+    void start(const uint8_t *mac, int mhz)
+    {
+        // the driver sets each block up when that block's part of it is loaded, and all again when the interface goes up; the
+        // second reset loads what was written after the first (the start of the pilots, dot11_tx.v)
+        blocks();
+        blocks();
         uint32_t lo = 0, hi = 0;
         memcpy(&lo, mac, 4);
         memcpy(&hi, mac + 4, 2);

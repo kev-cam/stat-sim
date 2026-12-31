@@ -11,6 +11,11 @@ simulation rather than by structural lint alone.
 > transistor-MC can't reach) — see **[`DELAY.md`](DELAY.md)**
 > (`statsim_delay.py` + `models/ncl_th_delay.json`).
 
+> **Also here: radio.** Models of RF chips and radio links for the same simulator
+> ([`rf/README.md`](rf/README.md)), and a **Wi-Fi tester** that joins an access point
+> or station given as HDL and reports what it does wrong. To try it, start with
+> **[`rf/wifi/GUIDE.md`](rf/wifi/GUIDE.md)**.
+
 The premise: a CDC bug is a *metastability* event. When a signal launched in
 clock domain A is sampled by a flip-flop in domain B whose clock is
 asynchronous, the data edge can land inside B's setup/hold aperture. B's flop

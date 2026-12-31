@@ -72,7 +72,7 @@ class Sent:
 
 
 def transmit(program, frames, name, work, wait=400, lag=1, first=False):
-    """A list of words for each frame -> the samples, a Sent for each frame that ended.  The first frame after the start has wrong
+    """A list of words for each frame -> the samples, a Sent for each frame that ended.  The first frame after a single set-up has wrong
     pilots (see the README), so an ACK goes ahead and is cut off, unless `first`."""
     stem = os.path.join(work, name)
     if not first:
@@ -211,7 +211,7 @@ def main():
     x, s, ok = single(p, 24, "first", first=True)
     g = np.vdot(ours[:320], x[:320]) / np.vdot(ours[:320], ours[:320])
     ratio = [np.real(phy.to_freq(x[at:at + 64] / g)[np.array(phy.PILOT_K) % 64] / phy.PILOT_V).mean() for at in range(336, len(ours) - 64, 80)]
-    say(not ok and min(ratio) > 0.9, "the first frame after the driver's start: pilots of one sign throughout, not the 127-long sequence; %s by our decoder" % ("right" if ok else "wrong"))
+    say(not ok and min(ratio) > 0.9, "the first frame after a single set-up: pilots of one sign throughout, not the 127-long sequence; %s by our decoder" % ("right" if ok else "wrong"))
     long_ = {n: single(mac.finish(rng.bytes(n - 4)), 6, "long_%d" % n) for n in (3053, 3057, 3070)}
     say(long_[3053][2] and long_[3057][1] and not long_[3057][2] and not long_[3070][1],
         "6 Mb/s: 3053 octets right, 3057 wrong, 3070 never end (guard intervals forgotten when 65536 samples have gone)")

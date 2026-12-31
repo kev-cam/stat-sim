@@ -274,7 +274,7 @@ class Device:
         def give(f, rate):
             self.given += 1
             h.put("host-tx %d %d %s" % (rate, self.given, f[:-4].hex()))
-        # what a station sends first: openwifi has its BSSID from it, and its first frame after the start cannot be read
+        # what a station sends first: openwifi has its BSSID from it
         give(mac.authentication(AP, self.me, AP, 1, wt.nav(6)), 6)
         ids = {}
         while self.supply:

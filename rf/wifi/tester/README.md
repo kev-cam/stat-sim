@@ -1,9 +1,10 @@
 # A Wi-Fi tester inside the simulation
 
 A station that answers: it finds a device over the air of the arena, joins it or lets it join, puts it through its
-tests and prints a line for each.  802.11a/g (OFDM, 20 MHz), open networks.
+tests and prints a line for each.  802.11a/g (OFDM, 20 MHz), open networks and WPA2.
+How to install it and test a design, step by step: the [guide](../GUIDE.md).
 
-Needs an nvc at 322dbb5e3 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg.vhd`), as everything here with a radio in it does.
+Needs an nvc at 8100176d8 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg.vhd`), as everything here with a radio in it does.
 
     make                                             libwifi_station.so (g++, FFTW)
     python3 station_check.py                         its radio by itself, against ../wifi_phy.py

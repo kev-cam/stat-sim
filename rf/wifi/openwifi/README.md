@@ -45,6 +45,10 @@ NB is a build of nvc with the arena, `8100176d8` or later: older ones may hang w
   At 250 rms 48 and 54 Mb/s are lost.  Signal to noise it needs: 4 dB at 6 Mb/s, 14 at 24, 22 at 54.
 - Carrier offset: right at 27 ppm of 2437 MHz, nothing at 30.  The limit is the driver's (`OPENOFDM_RX_PHASE_OFFSET_ABS_TH`,
   11: some 68 kHz); without it 60 ppm is right.  Two radios 25 ppm off each, the most 802.11g allows, may be 50 apart.
+- Long frames with an offset (2026-12-31): the receiver takes the sampling clock's error to be the carrier's, as it is with one crystal
+  for both, and turns the subcarriers accordingly (`rot_after_fft.v`).  With both off by up to 25 ppm 1552 octets are right at 6, 24 and
+  54 Mb/s.  With the carrier alone off, which is what `wiphy_radio.vhd` does, 1552 octets are lost from 15 to 20 ppm on and 1200 at 25: the
+  tester's `full size` fails with `--ppm 20`.  That is our radio's fault, not openwifi's.
 - The FCS is known 7.3 to 8.7 us after a frame's last sample, of the 16 there are until the ACK.
 
 ## The transmitter (2026-12-30)
@@ -56,10 +60,10 @@ NB is a build of nvc with the arena, `8100176d8` or later: older ones may hang w
 
 What is wrong with it:
 
-- **The first frame** after its driver starts has pilots of one sign throughout.  The driver lets go of the reset, then
-  writes the pilots' start; that is loaded only at the end of a frame.  Our decoder does not get such a frame.
-  **Not so on a board** (2026-12-31): the driver sets the blocks up twice, when it is loaded and when the interface goes up, and
-  the second reset loads the start.  Our stand-in for it, `openwifi_device.cpp`, does it once and loses that frame.
+- **The first frame** after a single set-up has pilots of one sign throughout: the start of the pilots, written after the reset,
+  is loaded only by the next reset or at the end of a frame.  Our decoder does not get such a frame.  `tx_check.py` shows it.
+  On a board it does not happen: the driver sets each block up twice, when its module is loaded and when the interface goes
+  up, and so does our stand-in for it, `openwifi_device.cpp`.
 - **Long frames**: when 65536 samples without guard intervals have gone (`|pkt_iq_sent[15:8]` in `dot11_tx.v`) it leaves out
   guard intervals.  At 6 Mb/s 3053 octets are right, 3057 wrong, 3070 never end, and it stays so until a reset.  Only
   6 Mb/s and MCS 0, and longer aggregates, get there: some 4 ms on the air.  Not above the 2304 octets of a plain MSDU.
@@ -119,7 +123,7 @@ acknowledges what is protected as anything else, and its retries still open.
 
 With Linux itself (`--linux`, see [`../tester`](../tester/README.md#linux-as-the-devices-software)): hostapd 2.11 and wpa_supplicant 2.11
 on the mac80211 of Linux 6.18, open and WPA2, in either part.  The same three fail, everything else passes, the KRACK step among
-it.  The first frame is lost, by our stand-in for its driver (above): hostapd's first beacon, or the station's probe request (it then joins by the beacon).
+it.
 DD-WRT's hostapd and wpa_supplicant in their place (`--root`): the same.
 
 ### With its own driver (2026-12-31)
@@ -147,7 +151,7 @@ the error should be smaller, not tried.
 
 Its registers against those our stand-in writes, before the first frame as an access point: the same but for the receive
 filter (ours lets the beacons of all networks through, the driver only while it scans), the contention windows (the driver has
-each class's own from the start, ours from the first QoS frame on), short slots (the driver a moment later) and the second set-up, above.
+each class's own from the start, ours from the first QoS frame on) and short slots (the driver a moment later).
 
 - **ack time passes, 15.8 to 15.9 us, but proves nothing**: the radio model puts a sample on the air 3.2 us after the converter, for
   reasons of its own, and that happens to be near the 3.4 us openwifi's settings leave for a board.

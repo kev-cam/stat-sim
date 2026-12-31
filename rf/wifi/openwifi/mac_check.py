@@ -46,9 +46,6 @@ class Bench:
         self.rng = self.air.rng
         self.seq = 0
         self.lines = []
-        # its first frame after the start has wrong pilots (README): let it be an ACK to nobody's loss
-        self.air.until(self.air.frame(self.air.now + 20, self.data(20), 6) + 100, 1)
-        self.air.received = []
 
     def say(self, ok, what, detail):
         self.lines.append((what, ok, detail))
