@@ -12,10 +12,13 @@ package wifi_station_pkg is
     -- the sample of instant m; what to do at instant m + 1: 0 nothing, 1 send a block, 2 fall silent, 3 end the run
     impure function wt_tick(h, m, i, q : real) return real;
     procedure wt_block(h : in real; iq : inout real_vector);
+    -- after wt_tick of instant m: the instant before which it puts out nothing new, whatever it hears
+    impure function wt_quiet(h, m : real) return real;
     attribute foreign : string;
     attribute foreign of wt_open  : function is "VHPIDIRECT wt_open";
     attribute foreign of wt_tick  : function is "VHPIDIRECT wt_tick";
     attribute foreign of wt_block : procedure is "VHPIDIRECT wt_block";
+    attribute foreign of wt_quiet : function is "VHPIDIRECT wt_quiet";
 end package;
 
 -- (never run: the attributes bind the names to libwifi_station.so)
@@ -32,11 +35,16 @@ package body wifi_station_pkg is
     begin
         null;
     end procedure;
+    impure function wt_quiet(h, m : real) return real is
+    begin
+        return 0.0;
+    end function;
 end package body;
 
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.math_real.all;
+library sv2vhdl;
 library rf;
 use rf.iq_pkg.all;
 use work.rf_spectrum_pkg.all;
@@ -83,8 +91,10 @@ begin
         variable seq : positive := 1;
         variable x : iq_sample;
         variable active : boolean;
+        variable promiser : integer;
     begin
         wait for 1 ns;                           -- (the resolver plugin's run ends before this)
+        promiser := sv2vhdl.arena_pkg.arena_promiser;
         h := wt_open(NAME, nf_db, frequency);
         loop
             t_tick := PHASE + m * WIFI_TS;
@@ -110,6 +120,7 @@ begin
                 x := (0.0, 0.0);
             end if;
             act := wt_tick(h, real(m), x.i, x.q);
+            sv2vhdl.arena_pkg.arena_promise(promiser, PHASE + integer(wt_quiet(h, real(m))) * WIFI_TS);
             m := m + 1;
             exit when act = 3.0 or t_tick >= run_time;
         end loop;

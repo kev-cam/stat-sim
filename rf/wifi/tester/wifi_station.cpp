@@ -338,7 +338,7 @@ struct Station {
     Frame now_sending;
     std::vector<cf> out;                                                // on the air
     int64_t out_from = NEVER, out_to = NEVER, block = 0;                // out_to: past the last sample
-    bool was_sending = false;
+    bool was_sending = false, closes = false;                           // closes: silence goes out next
     int slots = -1, slots_used = 0;
     int64_t idle_from = 0;
     bool sharing = false;
@@ -365,6 +365,10 @@ struct Station {
         char how[40];
         int id, rate, wait, used = 0;
         if (sscanf(l, "tx %d %39s %d %d %n", &id, how, &rate, &wait, &used) == 4 && used && rate_of(rate)) {
+            if (sharing && strcmp(how, "dcf")) {
+                fprintf(stderr, "wifi_station: Fatal: a station that shares the channel sends when its rules allow\n");
+                exit(1);
+            }
             queue.push_back({id, !strcmp(how, "dcf") ? -1.0 : atof(how), rate, wait != 0, unhex(l + used)});
         } else if (!strncmp(l, "set me ", 7)) {
             const Octets o = unhex(l + 7);
@@ -522,13 +526,14 @@ struct Station {
             return 3;
         // what goes out next
         const int64_t t = m + 1;
+        closes = false;
         if (out_from != NEVER) {
             if (t < block)
                 return 0;
             if (t < out_to)
                 return 1;
         }
-        const bool closes = out_from != NEVER;                          // the last block is out
+        closes = out_from != NEVER;                                     // the last block is out
         out_from = out_to = NEVER;
         if (t >= answer_at) {
             answer_at = NEVER;
@@ -557,6 +562,29 @@ struct Station {
             }
         }
         return closes ? 2 : 0;
+    }
+    // After tick(m): the instant before which nothing new goes on the air, whatever is heard until then (for the arena's
+    // other simulations).  Worked out for a station that shares; the tester's may be told to send at any time.
+    int64_t quiet(int64_t m) const
+    {
+        const int64_t t = m + 1;
+        if (!sharing || !fault.empty() || closes)
+            return t;
+        if (out_from != NEVER)
+            return std::max(t, block);                                  // the next block, or the silence after the last
+        if (answer_at != NEVER)
+            return std::max(t, answer_at);
+        const bool hearing = rx.state != Demodulator::SEARCH;
+        const int64_t answer = t + SIFS_N - 40;                         // to a frame that ends now, at the earliest
+        const int64_t clear = std::max(idle_from + DIFS_N, count_from); // (EIFS is off as soon as a good frame is heard)
+        int64_t own;
+        if (ack_until != NEVER)
+            own = hearing ? answer : ack_until;
+        else if (!queue.empty())
+            own = clear + (slots > 0 ? slots * SLOT_N : 0);
+        else                                                            // the script may think of something at its next event
+            own = std::max(clear, hearing ? t : (int64_t)std::min(talk.until * FS, 1e15) - 1);
+        return std::max(t, std::min(own, answer));
     }
     void take(double *iq)                                               // the block due now
     {
@@ -626,6 +654,7 @@ double wt_open(const uint8_t *name, int64_t len, double nf, double hz)
     return stations.size() - 1;
 }
 double wt_tick(double h, double m, double i, double q) { return stations[(int)h]->tick((int64_t)m, cf(i, q)); }
+double wt_quiet(double h, double m) { return stations[(int)h]->quiet((int64_t)m); }
 void wt_block(double h, double *iq, int64_t) { stations[(int)h]->take(iq); }
 
 double wh_open(const uint8_t *name, int64_t len)

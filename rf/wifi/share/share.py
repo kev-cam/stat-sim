@@ -16,13 +16,20 @@ Every transmission is known from its sender (the reference's report, the words a
 overlap, not a guess; and for each it is known whether the later one began in the same slot, which the rules allow, or
 into a channel that had been busy for longer than it takes to hear that.  A run with the reference's stations only is
 held against a model of the rules by themselves (class Rules), which shares no code with the stations.
+
+--fed: the same again with each device in a simulation of its own (devices), or every station (each), joined in the arena,
+beside the one simulation; every log of the two has to be the same.
 """
 import argparse
 import os
+import json
+import math
 import random
+import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -135,6 +142,7 @@ class Device:
     def __init__(self, d, name, a):
         self.name, self.me, self.a, self.d = name, DEVICES[name], a, d
         self.told, self.given = {2: 0, 3: 0}, 0
+        self.at = d                      # where its simulation runs
         self.link = wt.Link(d, name, os.path.join(d, name + ".log"))
         self.link.run(self.script)
 
@@ -158,7 +166,7 @@ class Device:
     def sent(self):
         """From the words at its DAC"""
         out = []
-        with open(os.path.join(self.d, self.name + ".air.log")) as f:
+        with open(os.path.join(self.at, self.name + ".air.log")) as f:
             for l in f:
                 if l[:2] == "T ":
                     t = int(l.split()[1]) / 40 + RADIO
@@ -170,12 +178,16 @@ class Device:
 
 
 # ---------------------------------------------------------------------------------------------- the bench
-def bench(ours, devices, a):
-    """The text of the bench: the access point in the middle, the others on a circle"""
-    import math
-    who = ["ap"] + ["ours%d" % k for k in range(1, ours + 1)] + devices
+def names(ours, devices):
+    return ["ap"] + ["ours%d" % k for k in range(1, ours + 1)] + devices
+
+
+def bench(who, here, a):
+    """The text of the bench: the access point in the middle, the others on a circle.  here: those in this simulation"""
     sig, body = [], []
     for k, w in enumerate(who):
+        if w not in here:
+            continue
         r = 0.0 if k == 0 else a.metres
         t = 2 * math.pi * k / (len(who) - 1)
         sig.append("    signal feed_%s : std_logic;\n    signal pos_%s : rf_position := (%.6f, %.6f, 0.0);" % (w, w, r * math.cos(t), r * math.sin(t)))
@@ -192,12 +204,13 @@ def bench(ours, devices, a):
                 "\n".join(sig), "\n".join(body)))
 
 
-def sources(d, devices):
+def sources(d, here):
+    devices = [w for w in here if w in DEVICES]
     s = [os.path.join(RF, "ad9361", "rf_spectrum_pkg.vhd"), os.path.join(RF, "ad9361", "ad9361_pkg.vhd"), os.path.join(WIFI, "wifi_air_pkg.vhd"),
          os.path.join(WIFI, "rf_spec_antenna_wifi.vhd"), os.path.join(TESTER_DIR, "wifi_tester.vhd")]
-    if any(w in DEVICES for w in devices):
+    if devices:
         s.append(os.path.join(WIPHY, "wiphy_radio.vhd"))
-    s += [os.path.join(WIFI, w, w + "_station.vhd") for w in devices if w in DEVICES]
+    s += [os.path.join(WIFI, w, w + "_station.vhd") for w in devices]
     return s + [os.path.join(d, "share_tb.vhd")]
 
 
@@ -278,46 +291,135 @@ def parse(mix):
     return ours, devices
 
 
-def one(a, mix):
-    ours, devices = parse(mix)
-    d = os.path.join(os.path.abspath(a.work), mix.replace("+", "_") + ("" if a.seed == 1 else "_s%d" % a.seed))
+def prepare(a, d, who, here):
+    """The simulation of the stations `here`, elaborated in d -> its command, its environment"""
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "share_tb.vhd"), "w") as f:
-        f.write(bench(ours, devices, a))
-    libs = []
-    if "wiphy" in devices:
+        f.write(bench(who, here, a))
+    if "wiphy" in here:
         import wiphy_arena as tool
         t = tool.Arena(argparse.Namespace(nvc_build=a.nvc_build, work=a.work, keep=True))
     else:
         import wifi_air_check as tool
         t = tool.Tool(a.nvc_build, a.work)
-    tool.TOP, tool.SOURCES = "share", sources(d, devices)
-    if "openwifi" in devices:
-        libs.append(os.path.join(os.path.abspath(a.work), "build", "obj", "libopenwifi_device.so"))
+    tool.TOP, tool.SOURCES = "share", sources(d, here)
     t.generate(d, {})
-    ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
+    libs = [os.path.join(t.nb, "lib", "sv2vhdl", "libarena.so"), STATION]
+    if "openwifi" in here:
+        libs.append(os.path.join(os.path.abspath(a.work), "build", "obj", "libopenwifi_device.so"))
+    # (the reference's stations end their simulation; one without them has to be told)
+    stop = [] if any(w not in DEVICES for w in here) else ["--stop-time=%dns" % (a.ms * 1e6 + 1000)]
+    return t, t.nvc + ["-r", "--ieee-warnings=off"] + stop + ["--load=" + ",".join(libs), "resolved_share"]
 
-    def listen(s):
+
+class Run:
+    """A run: the scripts, and one simulation (parts None) or one for each of `parts`, name -> its stations"""
+
+    def __init__(self, a, d, ours, devices, parts=None):
+        self.a, self.d, self.parts = a, d, parts
+        who = names(ours, devices)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        if parts is None:
+            t, self.cmd = prepare(a, d, who, who)
+        else:
+            sims = []
+            for n, here in parts.items():
+                sd = os.path.join(d, n)
+                t, cmd = prepare(a, sd, who, here)
+                sims.append({"name": n, "cwd": sd, "gen": os.path.join(sd, "gen"), "cmd": cmd})
+            with open(os.path.join(d, "federation.json"), "w") as f:
+                json.dump({"arenas": {"lab": {"vlan": "rf-lab"}}, "bands": {"wifi20_td": "lab"}, "simulations": sims}, f, indent=1)
+            self.cmd = [sys.executable, os.path.join(t.sv, "arena_ctl.py"), "run", "federation.json", "--logdir", os.path.join(d, "logs")]
+        self.env = dict(t.env, WIFI_TESTER_DIR=d)
+        self.ap = wt.Station(d, AP, label="ap", log=os.path.join(d, "ap.log"))
+        self.ap.run(self.listen)
+        self.stations = [Ours(d, k, a) for k in range(1, ours + 1)] + [Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices]
+        for n, here in (parts or {}).items():
+            for s in self.stations:
+                if s.name in here:
+                    s.at = os.path.join(d, n)
+
+    def listen(self, s):
         s.begin()
-        s.put("set seed %d" % (99 + 100 * a.seed))
-        s.sleep(a.ms * 1000.0)
-    ap.run(listen)
-    stations = [Ours(d, k, a) for k in range(1, ours + 1)] + [Device(d, w, a) if w in DEVICES else Ours(d, 99, a, True) for w in devices]
-    cmd = t.nvc + ["-r", "--ieee-warnings=off", "--load=" + ",".join([os.path.join(t.nb, "lib", "sv2vhdl", "libarena.so"), STATION] + libs), "resolved_share"]
-    t0 = time.time()
-    with open(os.path.join(d, "nvc.log"), "w") as f:
-        rc = subprocess.run(cmd, cwd=d, env=dict(t.env, WIFI_TESTER_DIR=d), stdout=f, stderr=subprocess.STDOUT).returncode
-    for l in [ap] + [s.link for s in stations]:
-        l.thread.join(5)
-        if l.error:
-            raise SystemExit("%s: %s" % (l.label, l.error))
-    if rc:
-        raise SystemExit("nvc ended with %d (%s/nvc.log)" % (rc, d))
-    ok = report(mix, *account(stations, ap, a, ap.now), a)
-    for s in stations:
+        s.put("set seed %d" % (99 + 100 * self.a.seed))
+        s.put("set sharing 1")
+        s.sleep(self.a.ms * 1000.0)
+
+    def start(self):
+        self.t0 = time.time()
+        self.out = open(os.path.join(self.d, "nvc.log"), "w")
+        self.proc = subprocess.Popen(self.cmd, cwd=self.d, env=self.env, stdout=self.out, stderr=subprocess.STDOUT)
+        self.watch = threading.Thread(target=self.time_it, daemon=True)
+        self.watch.start()
+
+    def time_it(self):
+        self.proc.wait()
+        self.took = time.time() - self.t0
+
+    def finish(self):
+        self.watch.join()
+        rc = self.proc.returncode
+        self.out.close()
+        for l in [self.ap] + [s.link for s in self.stations]:
+            l.thread.join(5)
+            l.log.close()
+            if l.error:
+                raise SystemExit("%s: %s" % (l.label, l.error))
+        if rc:
+            raise SystemExit("nvc ended with %d (%s/nvc.log)" % (rc, self.d))
+
+    def logs(self):
+        """What the run left: name -> file"""
+        f = {"ap.log": os.path.join(self.d, "ap.log")}
+        for s in self.stations:
+            f[s.name + ".log"] = os.path.join(self.d, s.name + ".log")
+            if isinstance(s, Device):
+                f[s.name + ".air.log"] = os.path.join(s.at, s.name + ".air.log")
+        return f
+
+
+def lines_until(path, us):
+    """A log up to that time.  (The simulations of a federation do not all end at the same instant, and a line has the time
+    its frame began: what was still to end then is in one log and not in the other.)"""
+    out = []
+    with open(path) as f:
+        for l in f:
+            w = l.split()
+            t = int(w[1]) / 40 if w[0] in ("T", "G", "P") else float(w[0]) if w[0][0].isdigit() else 0.0
+            if t < us:
+                out.append(l)
+    return out
+
+
+def one(a, mix):
+    ours, devices = parse(mix)
+    d = os.path.join(os.path.abspath(a.work), mix.replace("+", "_") + ("" if a.seed == 1 else "_s%d" % a.seed))
+    run, fed = Run(a, d, ours, devices), None
+    if a.fed:
+        who = names(ours, devices)
+        if a.fed == "each":
+            parts = {w: [w] for w in who}
+        else:
+            parts = {"house": [w for w in who if w not in DEVICES], **{w: [w] for w in who if w in DEVICES}}
+        fed = Run(a, d + "_fed", ours, devices, parts)
+        fed.start()
+    run.start()
+    run.finish()
+    ok = report(mix, *account(run.stations, run.ap, a, run.ap.now), a)
+    for s in run.stations:
         if isinstance(s, Device):
             print("    %s's host is told: %d arrived, %d lost" % (SHOWN[s.name], s.told[2], s.told[3]))
-    print("    (%.0f s; %s)" % (time.time() - t0, d), flush=True)
+    print("    (%.0f s; %s)" % (run.took, d), flush=True)
+    if fed:
+        fed.finish()
+        x, y = run.logs(), fed.logs()
+        n = {k: (lines_until(x[k], a.ms * 1000 - 500), lines_until(y[k], a.ms * 1000 - 500)) for k in x}
+        differ = [k for k, (p, q) in n.items() if p != q]
+        print("    %s  federated, %d simulations: %s (%.0f s)" % ("FAIL" if differ else "PASS", len(fed.parts), "DIFFERENT: " + ", ".join(
+            "%s from line %d" % (k, next((i for i, (u, v) in enumerate(zip(*n[k])) if u != v), min(map(len, n[k]))) + 1) for k in differ) if differ else
+            "%d logs the same, %d lines" % (len(n), sum(len(p) for p, _ in n.values())), fed.took), flush=True)
+        ok = ok and not differ
     return 0 if ok else 1
 
 
@@ -337,6 +439,7 @@ def main():
     ap.add_argument("--metres", type=float, default=10.0, help="of each station from the access point")
     ap.add_argument("--queue", type=int, default=3, help="frames a device's host keeps with it")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--fed", choices=("devices", "each"), help="also with a simulation for each device, or for each station")
     a = ap.parse_args()
     if not a.nvc_build:
         raise SystemExit("needs --nvc-build (or NB)")

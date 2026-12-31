@@ -63,6 +63,33 @@ the channel openwifi is the faster for it, so a test of one device praises what 
 **Both:** bladeRF-wiphy's 25 us come before openwifi's 37.  openwifi then sometimes begins 12 us into bladeRF-wiphy's frame:
 at 25 us it was already on its way.  The others get through in between, since openwifi draws slots when it finds the channel busy.
 
+## A simulation for each device
+
+As vendors would meet: each brings a simulator of its own, and the arena joins them.  `--fed devices` gives each device its
+own and leaves the reference's stations and the access point together in another; `--fed each` gives every station one.
+The same run goes on as one simulation beside it, and every log of the two has to be the same, line by line, a device's
+DAC words too.  Needs an nvc at 322dbb5e3 or later (`arena_promise`).
+
+| mix | simulated | one simulation | a simulation each | logs |
+|---|---|---|---|---|
+| 5 | 20 ms | 23 s | 6: 11 s | the same |
+| 8 | 15 ms | 26 s | 9: 10 s | the same |
+| 4 and greedy | 15 ms | 15 s | 6: 4 s | the same |
+| 3 and openwifi | 20 ms | 23 s | 2: 13 s | the same |
+| 1 and bladeRF-wiphy | 4 ms | 42 s | 2: 39 s | the same |
+| 3, openwifi and bladeRF-wiphy | 12 ms | 142 s | 3: 111 s | the same, 162587 lines |
+
+The last took 479 s in three simulations before there were promises, and before nvc's hook on scheduled values looked at
+watched signals only.
+
+Some 10 m apart, stations hear each other after 33 ns, and simulators that know no more than that have to agree at every clock.
+But a radio knows more.  A device's gathers 64 samples before any of them is on the air, so it can promise 3.2 us of
+silence at any time; a station of the reference knows its next block, the time its ACK is due, the slots it still
+has to wait, and that no frame it might yet hear is answered in less than 16 us.  They say so (`arena_promise` in
+nvc's `arena_pkg`), and the others run on until then.  A promise changes no value, and one that is broken stops the run.
+
+What it cannot do is to go faster than the slowest: with bladeRF-wiphy nearly all the work is in the one design.
+
 ## Limits
 
 - **openwifi's 37 us have 3.2 of the radio model in them**, not known from a board.  The others stay shut out up to some

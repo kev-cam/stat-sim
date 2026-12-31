@@ -38,6 +38,7 @@
 --
 -- LOG: "T <clock> <i> <q>" for every DAC word, "P <clock> <dBm> <samples>" at the end of a transmission
 -- (its mean level at the pin), "G <clock> <dB>" when the receive gain changes, and a remark at the end.
+library sv2vhdl;
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -133,6 +134,7 @@ begin
         variable lock_sr : std_logic_vector(0 to 7) := (others => '0');     -- the pulse on its way
         variable locks : natural := 0;
         constant PERIOD : natural := integer(round(AD9361_AGC_PERIOD * WIFI_FS));
+        variable promiser : integer := -1;
 
         -- one settling step from a measured sub-block; true when it needed no more than 1 dB
         impure function adjust(p : real; clipped : boolean) return boolean is
@@ -226,6 +228,18 @@ begin
                 blk0 := blk0 + 2 * SPEC_N;
                 blk := LINES_ZERO;
                 filled := false;
+            end if;
+
+            -- nothing goes out before the block being gathered is full; one not begun yet takes as long
+            if promiser < 0 and now > 1 ns then      -- (the resolver plugin's run ends before this)
+                promiser := sv2vhdl.arena_pkg.arena_promiser;
+            end if;
+            if promiser < 0 then
+                null;
+            elsif tx_on then
+                sv2vhdl.arena_pkg.arena_promise(promiser, now + (blk0 + 2 * (SPEC_N - 1) - clk_n) * 25 ns);
+            else
+                sv2vhdl.arena_pkg.arena_promise(promiser, now + 2 * (SPEC_N - 1) * 25 ns);
             end if;
 
             -- the receiver

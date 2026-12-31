@@ -3,6 +3,8 @@
 A station that answers: it finds a device over the air of the arena, joins it or lets it join, puts it through its
 tests and prints a line for each.  802.11a/g (OFDM, 20 MHz), open networks.
 
+Needs an nvc at 322dbb5e3 or later, with `arena_promise` (`lib/sv2vhdl/arena_pkg.vhd`), as everything here with a radio in it does.
+
     make                                             libwifi_station.so (g++, FFTW)
     python3 station_check.py                         its radio by itself, against ../wifi_phy.py
     NB=... python3 selftest.py --work DIR            a device that ought to pass, then with ten faults, one at a time
@@ -73,6 +75,6 @@ interface is (`../wiphy/wiphy_live_host.vhd` is one, `../openwifi/openwifi_stati
 - The tester does not hear while it sends.
 - The planted faults show that the tests catch those ten; tester and reference device share their code, so a
   misreading of the standard common to both would pass.  Intervals and limits are from recollection.
-- One simulation only so far, not federated.
+- The tests run in one simulation; federated runs are in `../share`.
 - `set sharing 1` gives the station the rules for a channel with others on it (window, EIFS, reservations); the tests here
   leave it off.  Several stations at once: [`../share`](../share/README.md).
