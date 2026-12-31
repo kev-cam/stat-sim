@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+/dts-v1/;
+/* What openwifi's driver looks for on a ZedBoard (its kernel_boot/boards/zed_fmcs2/devicetree.dts), with openwifi_board.c below it */
+/ {
+	model = "ZC706, simulated";		/* one of the large FPGAs, as openwifi_build.py builds the blocks */
+	compatible = "stat-sim,openwifi";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	fpga {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		interrupt-parent = <&lines>;
+
+		lines: interrupt-controller { compatible = "stat-sim,openwifi-irq"; interrupt-controller; #interrupt-cells = <1>; };
+		dma: dma { compatible = "stat-sim,openwifi-dma"; #dma-cells = <1>; };
+		spi {
+			compatible = "stat-sim,openwifi-spi";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			ad9361-phy@0 { compatible = "stat-sim,ad9361"; reg = <0>; spi-max-frequency = <10000000>; };
+		};
+		cf-ad9361-dds-core-lpc { compatible = "stat-sim,openwifi-dds"; };
+
+		tx_intf@83c00000 { compatible = "sdr,tx_intf"; reg = <0x83c00000 0x10000>; interrupts = <3>; };
+		openofdm_tx@83c10000 { compatible = "sdr,openofdm_tx"; reg = <0x83c10000 0x10000>; };
+		rx_intf@83c20000 { compatible = "sdr,rx_intf"; reg = <0x83c20000 0x10000>; interrupts = <0 1>; };
+		openofdm_rx@83c30000 { compatible = "sdr,openofdm_rx"; reg = <0x83c30000 0x10000>; };
+		xpu@83c40000 { compatible = "sdr,xpu"; reg = <0x83c40000 0x10000>; };
+		sdr {
+			compatible = "sdr,sdr";
+			dmas = <&dma 0 &dma 1>;
+			dma-names = "rx_dma_s2mm", "tx_dma_mm2s";
+			interrupt-names = "not_valid_anymore", "rx_pkt_intr", "tx_itrpt0", "tx_itrpt";
+			interrupts = <0 1 2 3>;
+		};
+	};
+};

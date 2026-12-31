@@ -7,6 +7,14 @@
 // frames in and out as the DMA engines carry them, what became of a frame sent, on the interrupt.  A register access takes the
 // clocks the bus takes and the driver's own time is nothing but for 2 us to an interrupt: a real host is slower.  The C functions at the end are the interface.
 //
+// If there is a socket driver.sock in the directory, the driver is at its other end (openwifi_linux.py: the real one, in Linux) and
+// this file does nothing of its own.  Then the simulation stands still while the driver decides.  Lines from it:
+//   w <block> <reg> <value>   a register to write (hexadecimal; registers count from 0)
+//   r <block> <reg>           one to read: v <us> <value> comes back, once the bus has it
+//   t <hex>                   octets for the transmitter's DMA, after the registers written before
+//   go <us>                   go on until that time, or until there is something to say
+// and to it: timer <us>; irq <us> <line>, 1 a frame is received, 3 one is sent; rx <us> <hex>, what the receiver's DMA has brought
+//
 // Time: one call of step() is a sample at 20 MS/s, 50 ns: 5 clocks of 100 MHz for the blocks, 2 of 40 MHz for the converters.
 #include "Vopenwifi_top.h"
 #include "verilated.h"
@@ -19,6 +27,8 @@
 #include <dlfcn.h>
 #include <functional>
 #include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -48,6 +58,7 @@ struct Device {
         int block, reg;
         uint32_t v;
         std::function<void(uint32_t)> got; // a read, if there is one
+        bool fetch = false;                // a read, of whatever register
     };
     std::deque<Op> ops;
     int op_state = 0;
@@ -59,6 +70,8 @@ struct Device {
     std::vector<uint64_t> packet;
     int dma_done = 0, next_id = 0, irqs = 0, irq_wait = 0;
     bool reading = false;
+    struct Driver *driver = nullptr;
+    bool rx_line = false, tx_line = false;
     std::deque<Received> received;
     std::deque<Done> done;
     uint32_t info[4]{};
@@ -75,7 +88,7 @@ struct Device {
             write(block, 0, 0);
     }
 
-    Device(const uint8_t *mac, int mhz, int gain_db) : gain(gain_db)
+    Device(const uint8_t *mac, int mhz, int gain_db, struct Driver *who = nullptr) : gain(gain_db), driver(who)
     {
         d.clk = d.adc_clk = d.resetn = 0;
         d.adc_rst = 1;
@@ -91,7 +104,8 @@ struct Device {
         d.adc_rst = 0;
         for (int i = 0; i < 20; i++)
             step(0, 0, nullptr, nullptr);
-        start(mac, mhz);
+        if (!driver)
+            start(mac, mhz);
         while (!ops.empty() || op_state)
             step(0, 0, nullptr, nullptr);
         samples = 0;
@@ -282,10 +296,14 @@ struct Device {
         } else if (op_state == 3) {
             op_state = 0;
         }
-        if (op_state == 0 && !ops.empty() && beats.empty() && !sending) {
+        if (op_state == 0 && !ops.empty() && ops.front().block < 0) { // not a register: something to do in its turn
+            Op op = ops.front();
+            ops.pop_front();
+            op.got(0);
+        } else if (op_state == 0 && !ops.empty() && beats.empty() && !sending) {
             const Op &op = ops.front();
             d.block = op.block;
-            if (op.block == TX_INTF && op.reg >= 21) {
+            if (op.fetch || (op.block == TX_INTF && op.reg >= 21)) {
                 d.araddr = op.reg * 4;
                 d.arvalid = d.rready = 1;
                 op_state = 2;
@@ -306,12 +324,19 @@ struct Device {
         if (mvalid) {
             packet.push_back(mdata);
             if (mlast) {
-                take_packet();
+                if (driver)
+                    driver_packet();
+                else
+                    take_packet();
                 dma_done = 100;
             }
         }
         d.s2mm_introut = dma_done > 0 && dma_done < 10;
         dma_done -= dma_done > 0;
+        if (driver) {
+            driver_lines(d.openwifi_ip_rx_pkt_intr, irq);
+            return;
+        }
         if (irq) // the status is written some clocks after it; no host is that fast
             irq_wait = HOST_LATENCY;
         else if (irq_wait && !--irq_wait) {
@@ -321,6 +346,9 @@ struct Device {
                 ask();
         }
     }
+
+    void driver_packet();
+    void driver_lines(bool rx, bool tx);
 
     void step(int16_t i, int16_t q, int16_t *oi, int16_t *oq)
     {
@@ -353,6 +381,120 @@ struct Device {
                d.xpu_0_ch_idle_final << 7 | d.xpu_0_backoff_done << 8 | d.xpu_0_mute_adc_out_to_bb << 9 | (d.xpu_0_rssi_half_db & 0x7ff) << 16;
     }
 };
+
+// The driver at the other end of driver.sock
+struct Driver {
+    FILE *in, *out;
+    double until = 0; // us
+    bool asked = false, answered = false, gone = false;
+    uint32_t answer = 0;
+    struct Event {
+        uint64_t clock; // not before this one
+        std::string what;
+    };
+    std::deque<Event> events;
+
+    static Driver *open()
+    {
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        strcpy(a.sun_path, "driver.sock");
+        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || access(a.sun_path, F_OK) || connect(fd, (sockaddr *)&a, sizeof a)) {
+            if (fd >= 0)
+                close(fd);
+            return nullptr;
+        }
+        Driver *d = new Driver;
+        d->in = fdopen(fd, "r");
+        d->out = fdopen(dup(fd), "w");
+        fputs("hello\n", d->out);
+        fflush(d->out);
+        return d;
+    }
+
+    void say(const std::string &l)
+    {
+        fprintf(out, "%s\n", l.c_str());
+        fflush(out);
+    }
+
+    // between two samples: tells what there is to tell, takes what is to be done
+    void talk(Device &d)
+    {
+        const double now = d.samples / 20.0;
+        char b[80];
+        if (gone)
+            return;
+        if (asked) {
+            if (!answered)
+                return;
+            snprintf(b, sizeof b, "v %.3f %x", now, answer);
+            asked = answered = false;
+            say(b);
+        } else if (!events.empty() && events.front().clock <= d.clocks) {
+            snprintf(b, sizeof b, " %.3f ", now);
+            std::string e = events.front().what;
+            events.pop_front();
+            say(e.insert(e.find(' '), std::string(b, strlen(b) - 1)));
+        } else if (now >= until) {
+            snprintf(b, sizeof b, "timer %.3f", now);
+            say(b);
+        } else {
+            return;
+        }
+        static char l[1 << 17];
+        while (fgets(l, sizeof l, in)) {
+            unsigned block, reg, v;
+            if (sscanf(l, "w %x %x %x", &block, &reg, &v) == 3 && block < 5) {
+                d.write(block, reg, v);
+            } else if (sscanf(l, "r %x %x", &block, &reg) == 2 && block < 5) {
+                asked = true;
+                d.ops.push_back({(int)block, (int)reg, 0, [this](uint32_t x) { answer = x, answered = true; }, true});
+                return;
+            } else if (l[0] == 't') {
+                std::vector<uint8_t> o;
+                for (const char *p = l + 2; sscanf(p, "%2x", &v) == 1; p += 2)
+                    o.push_back(v);
+                std::vector<uint64_t> w((o.size() + 7) / 8, 0);
+                memcpy(w.data(), o.data(), o.size());
+                d.ops.push_back({-1, 0, 0, [&d, w](uint32_t) {
+                                     for (size_t i = 0; i < w.size(); i++)
+                                         d.beats.push_back({w[i], i + 1 == w.size()});
+                                 }});
+            } else if (sscanf(l, "go %lf", &until) == 1) {
+                return;
+            } else {
+                break; // "stop"
+            }
+        }
+        gone = true;
+    }
+};
+
+// the DMA has all of a packet: it is in the host's memory before the interrupt
+void Device::driver_packet()
+{
+    std::string s = "rx ";
+    char b[3];
+    for (uint64_t w : packet)
+        for (int i = 0; i < 8; i++) {
+            snprintf(b, sizeof b, "%02x", (unsigned)(w >> 8 * i & 255));
+            s += b;
+        }
+    packet.clear();
+    driver->events.push_back({clocks, s});
+}
+
+void Device::driver_lines(bool rx, bool tx)
+{
+    if (rx && !rx_line)
+        driver->events.push_back({clocks + HOST_LATENCY, "irq 1"});
+    if (tx && !tx_line)
+        driver->events.push_back({clocks + HOST_LATENCY, "irq 3"});
+    rx_line = rx;
+    tx_line = tx;
+}
 
 extern "C" {
 Device *openwifi_new(const uint8_t *mac, int mhz, int gain_db) { return new Device(mac, mhz, gain_db); }
@@ -415,6 +557,7 @@ double ow_open(const uint8_t *mac, int64_t len, double mhz)
     uint8_t me[6]{};
     for (int i = 0; i < 6 && 2 * i + 1 < len; i++)
         me[i] = (uint8_t)strtol(std::string((const char *)mac + 2 * i, 2).c_str(), nullptr, 16);
+    Driver *driver = Driver::open();
     // its tables are looked for in the directory it was built in
     Dl_info so;
     char here[4096];
@@ -422,7 +565,7 @@ double ow_open(const uint8_t *mac, int64_t len, double mhz)
         fprintf(stderr, "openwifi_device: Fatal: cannot go to its tables\n");
         exit(1);
     }
-    seats.push_back({new Device(me, (int)mhz, 76)});
+    seats.push_back({new Device(me, (int)mhz, 76, driver)});
     if (chdir(here))
         exit(1);
     return seats.size() - 1;
@@ -458,6 +601,8 @@ void ow_sample(double h, double *buf, int64_t)
     Device *d = seats[(int)h].d;
     int16_t i, q;
     d->d.gpio_status = 0x80 | (int)lround(buf[2]);
+    if (d->driver)
+        d->driver->talk(*d);
     d->step((int16_t)buf[0], (int16_t)buf[1], &i, &q);
     buf[0] = i;
     buf[1] = q;

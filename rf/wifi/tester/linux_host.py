@@ -55,12 +55,13 @@ class Queue:
 class Linux:
     """Times are nanoseconds of its clock, 0 when it boots."""
 
-    def __init__(self, where, kernel, init, *args, memory="96M", radio="linux"):
+    def __init__(self, where, kernel, init, *args, memory="96M", radio="linux", hwsim=True):
         self.where, self.now, self.request, self.waiting = where, 0, None, False
         self.frames = []                 # sent and not yet fetched: (time, octets without FCS, Mb/s, tries, cookie, wants an ACK)
         self.address = bytes.fromhex("420000000000")        # of the first radio, in hwsim's messages
         self.regions, self.queues, self.req, self.call = [], [Queue(), Queue()], None, set()
         self.seq = self.runs = 0
+        self.others = getattr(self, "others", {})           # more to listen to: socket -> what to do about it
         self.log = os.path.join(where, radio + ".console")
         names = [os.path.join(where, radio + x) for x in ("-time.sock", "-radio.sock")]
         self.listen = []
@@ -72,7 +73,7 @@ class Linux:
             s.listen(1)
             self.listen.append(s)
         cmd = [kernel, "mem=" + memory, "root=/dev/root", "rootfstype=hostfs", "rootflags=/", "ro", "quiet", "init=" + init, "time-travel=ext:" + names[0],
-               "virtio_uml.device=%s:29" % names[1], "mac80211_hwsim.radios=1", "con=null", "con0=null,fd:1", "uml_dir=" + where, "umid=" + radio] + list(args)
+               "mac80211_hwsim.radios=%d" % hwsim, "con=null", "con0=null,fd:1", "uml_dir=" + where, "umid=" + radio] + (["virtio_uml.device=%s:29" % names[1]] if hwsim else []) + list(args)
         self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, start_new_session=True)
         self.clock = self.radio = None
         self.clock = self._accept(self.listen[0])
@@ -165,11 +166,14 @@ class Linux:
     def _pump(self, done):
         """Listens to it until done()"""
         while not done():
-            r = select.select([s for s in (self.clock, self.radio, None if self.radio else self.listen[1]) if s], [], [], 60)[0]
+            r = select.select([s for s in (self.clock, self.radio, None if self.radio else self.listen[1]) if s] + list(self.others), [], [], 60)[0]
             if not r:
                 raise Dead("Linux is stuck at %.6f s: see %s" % (self.now / 1e9, self.log))
             for s in r:
-                if s is self.listen[1]:
+                if s in self.others:
+                    self.others[s]()
+                    break                # (which may have changed what there is to listen to)
+                elif s is self.listen[1]:
                     self.radio = s.accept()[0]
                 elif s is self.radio:
                     self._device()

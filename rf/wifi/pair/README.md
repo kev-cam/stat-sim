@@ -29,7 +29,7 @@ Faults that each has, seen here, and that the other puts up with:
 - bladeRF-wiphy's ACK starts 7 to 12 us after the frame, not 16.  openwifi takes it: it listens from the end of its frame.
 - bladeRF-wiphy sends its next frame 25 us after an ACK; 34 is the least.
 - Neither acknowledges faster than 6 Mb/s.
-- The first frame that openwifi sends after its start cannot be read (its pilots, `../openwifi/README.md`): a beacon or a
+- The first frame that openwifi sends after its start cannot be read here (by our stand-in for its driver, not on a board: `../openwifi/README.md`): a beacon or a
   probe request, of which there is soon another.
 
 ## Limits

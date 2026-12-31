@@ -75,7 +75,8 @@ they can, in `linux.console`.
 - Linux has its own ways, and the tester takes them: it chooses the rates of its data; hostapd beacons every 15 units at
   least, takes no second answer to the same message 1 (the tester joins again) and repeats message 3 after 100 ms.
   A run is some 80 to 230 ms long for that.
-- Not in it: the driver of the device.  `mac80211_hwsim` stands where openwifi's `sdr.c` would be.
+- Not in it: the driver of the device; `mac80211_hwsim` stands in its place.  openwifi's own can be there:
+  [`../openwifi`](../openwifi/README.md#with-its-own-driver-2026-12-31).
 - Its random numbers are its own: nonces and keys differ from run to run.
 
 `--root DIR` takes hostapd or wpa_supplicant from another system's files, on this same kernel.  Tried with **DD-WRT**, the

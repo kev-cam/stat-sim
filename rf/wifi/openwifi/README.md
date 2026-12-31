@@ -32,6 +32,8 @@ NB is a build of nvc with the arena, `8100176d8` or later: older ones may hang w
 | `openwifi_device.py` | that from Python, and the air around it |
 | `mac_check.py` | the protocol: what it acknowledges, hands on, sends, repeats, and how it gives way |
 | `openwifi_station.vhd` | openwifi as a station of the arena, behind the AD9361 of `../wiphy/wiphy_radio.vhd` |
+| `openwifi_linux.py` | openwifi's own Linux driver in place of `openwifi_device.cpp`'s: builds the kernel, stands between it and the blocks |
+| `openwifi_board.c`, `openwifi_board.dts` | the board that driver finds, a part of that kernel; GPL-2.0, as a kernel's part has to be |
 | `openwifi_tester.py`, `openwifi_tester_tb.vhd` | that before the tester, as an access point and as a station |
 
 ## The receiver (2026-12-29)
@@ -56,6 +58,8 @@ What is wrong with it:
 
 - **The first frame** after its driver starts has pilots of one sign throughout.  The driver lets go of the reset, then
   writes the pilots' start; that is loaded only at the end of a frame.  Our decoder does not get such a frame.
+  **Not so on a board** (2026-12-31): the driver sets the blocks up twice, when it is loaded and when the interface goes up, and
+  the second reset loads the start.  Our stand-in for it, `openwifi_device.cpp`, does it once and loses that frame.
 - **Long frames**: when 65536 samples without guard intervals have gone (`|pkt_iq_sent[15:8]` in `dot11_tx.v`) it leaves out
   guard intervals.  At 6 Mb/s 3053 octets are right, 3057 wrong, 3070 never end, and it stays so until a reset.  Only
   6 Mb/s and MCS 0, and longer aggregates, get there: some 4 ms on the air.  Not above the 2304 octets of a plain MSDU.
@@ -115,8 +119,35 @@ acknowledges what is protected as anything else, and its retries still open.
 
 With Linux itself (`--linux`, see [`../tester`](../tester/README.md#linux-as-the-devices-software)): hostapd 2.11 and wpa_supplicant 2.11
 on the mac80211 of Linux 6.18, open and WPA2, in either part.  The same three fail, everything else passes, the KRACK step among
-it.  The first frame is lost, as said above: hostapd's first beacon, or the station's probe request (it then joins by the beacon).
+it.  The first frame is lost, by our stand-in for its driver (above): hostapd's first beacon, or the station's probe request (it then joins by the beacon).
 DD-WRT's hostapd and wpa_supplicant in their place (`--root`): the same.
+
+### With its own driver (2026-12-31)
+
+`--driver` puts openwifi's Linux driver there too, `sdr.c` and its five fellows as they are published (openwifi `c721b67`): what
+they write to a register goes to the simulated block, what they read comes from it, and so for frames and interrupts.
+
+    python3 openwifi_linux.py build --source linux-6.18.2 --openwifi openwifi --adi DIR        2 minutes; --help says what DIR holds
+    NB=... python3 openwifi_tester.py ... --linux linux-6.18.2/linux --tools DIRS --driver [--wpa PASSPHRASE] both
+
+Changed in the driver for this kernel: `const` in three places of `sysfs_intf.c`, and names of variables that its modules have
+in common, by the compiler's options.  A stand-in is what is around it (`openwifi_board.c`): Xilinx's DMA engine with its
+driver, and the AD9361's driver, which does nothing: the radio is on its channel from the start.  Linux computes in no time; a
+register takes its clocks on the bus, an interrupt 2 us.  `OPENWIFI_TRACE=1` has every access in `driver.log`.
+
+It joins and is joined, open and WPA2, passes data both ways and all steps on the keys.  The three faults above remain, so they
+are not due to our stand-in for the driver.  One is new, as an access point:
+
+    FAIL  beacon time  every 119.80, 120.00 ms, says 102.40; ssid 'plugfest'
+
+The driver times its beacons with `schedule_delayed_work`, in ticks of the kernel, 10 ms here and in openwifi's configuration
+for 32-bit boards (`CONFIG_HZ=100`), and starts the next wait when the last is over.  With an interval of 15 units it is 30 ms for
+15.36.  A station that sleeps by the interval announced would wake at the wrong times.  On its 64-bit boards a tick is 4 ms:
+the error should be smaller, not tried.
+
+Its registers against those our stand-in writes, before the first frame as an access point: the same but for the receive
+filter (ours lets the beacons of all networks through, the driver only while it scans), the contention windows (the driver has
+each class's own from the start, ours from the first QoS frame on), short slots (the driver a moment later) and the second set-up, above.
 
 - **ack time passes, 15.8 to 15.9 us, but proves nothing**: the radio model puts a sample on the air 3.2 us after the converter, for
   reasons of its own, and that happens to be near the 3.4 us openwifi's settings leave for a board.

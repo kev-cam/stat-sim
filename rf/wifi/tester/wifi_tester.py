@@ -864,7 +864,7 @@ def test_access_point(s, rep, dut, hz, wpa=None):
     s.begin()
     beacons = []
     while len(beacons) < 3:
-        b = s.wait(is_frame(mac.MGMT, mac.BEACON, dut), 50000)
+        b = s.wait(is_frame(mac.MGMT, mac.BEACON, dut), 150000)
         if b is None:
             break
         beacons.append(b)
@@ -975,10 +975,11 @@ def retry(frame, again):
     return bytes(f) + mac.fcs(f)
 
 
-def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0, verbose=False, metres=0.0, wpa=None, linux=None):
+def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0, verbose=False, metres=0.0, wpa=None, linux=None, driver=None):
     """Runs the simulation `cmd` in d with the tester's script and the device's beside it.  device: a DeviceHost or
     StationHost.  wpa: a passphrase, for a WPA2 network.  linux: the arguments kernel and tools of
-    linux_host.on_linux, for Linux in place of the device's script.  -> the Report; `took`: simulated ms and seconds"""
+    linux_host.on_linux, for Linux in place of the device's script.  driver: a script with the arguments of on_linux for a Link
+    "driver", if Linux is to be there, at the device's registers, and not where its frames come in.  -> the Report; `took`: simulated ms and seconds"""
     rep = Report()
     s = Station(d, me, power, verbose=verbose)
     s.flight = 2 * metres / 299.792458
@@ -986,7 +987,13 @@ def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0,
         from linux_host import on_linux
         s.picks, s.patience = True, 130000.0
         beacon = max(beacon, 15) if part == "ap" else 100          # (15: the least hostapd takes; a station misses none in between)
-        device.run(on_linux, part, device.me, SSID.decode(), channel, beacon, wpa and wpa.decode(), *linux)
+        if driver:
+            low = Link(d, "driver", os.path.join(d, "driver.log"))
+            low.where = d
+            device.run(lambda h: [h.wait(1e12) for _ in iter(int, 1)])      # nothing comes that way
+        else:
+            low = device
+        low.run(driver or on_linux, part, device.me, SSID.decode(), channel, beacon, wpa and wpa.decode(), *linux)
     if part == "ap":
         if not linux:
             device.run(AccessPoint, beacon, channel, wpa)
@@ -1001,7 +1008,9 @@ def run_tests(d, cmd, env, part, me, device, hz, channel=6, beacon=3, power=0.0,
         f.write(r.stdout)
     s.thread.join(5)
     device.thread.join(5)
-    trouble = [e[-1500:] for e in (s.error, device.error) if e]
+    if driver:
+        low.thread.join(5)
+    trouble = [e[-1500:] for e in (s.error, device.error, driver and low.error) if e]
     trouble += [l for l in r.stdout.splitlines() if ("rror" in l or "atal" in l or "ailure" in l or "time is up" in l) and "End of Simulation" not in l][-10:]
     if r.returncode or trouble:
         raise SystemExit("%s: nvc ended with %d\n%s\n(%s/nvc.log)" % (part, r.returncode, "\n".join(trouble), d))
