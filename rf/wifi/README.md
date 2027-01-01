@@ -423,7 +423,7 @@ and the standard's figures are those of IEEE 802.11's OFDM PHYs as remembered, n
                 50      121.8  2 of 2         2 of 2         4 heard, +122.2 kHz
                -50     -121.8  2 of 2         2 of 2         4 heard, -121.5 kHz
                 80      195.0  0 of 2         0 of 2         none heard
-    PASS  carrier offset   every frame reaches the host with the carriers up to 50 ppm apart (two stations each 25 ppm off, the standard's tolerance in this band); the reference measures the modem's own carrier within 0.4 kHz of where its error puts it; frames are lost at 80 ppm
+    PASS  carrier offset   every frame reaches the host, and every ACK the reference, with the carriers up to 50 ppm apart (two stations each 25 ppm off, the standard's tolerance in this band); the reference measures the modem's own carrier within 0.4 kHz of where its error puts it; frames are lost at 80 ppm
     6 check(s) failed
 
 What the air adds to what the wire showed:
@@ -513,8 +513,9 @@ The files are analysed with `--relaxed` (a shared variable that is not of a prot
 
 - The 20 MHz OFDM rates only.  The design's DSSS receive path is built and idle.
 - Free space only between the antennas: no reflections, no fading, no interference but the stations'
-  own.  A path's delay is rounded up to the receiver's next sampling instant.  The sample clocks
-  have no error (a reference's error moves the carrier only), and antennas do not move.  A receiver
+  own.  A path's delay is rounded up to the receiver's next sampling instant.  A modem's
+  reference error moves its carrier and its clock, sampling included; the stations of ours (`wifi_air_tester.vhd`, `tester`) have a
+  clock without error, and an offset given to them is the carrier's only.  Antennas do not move.  A receiver
   keeps six senders apart at once.
 - The radio is the AD9361 model one sample at a time, without the chip's filters and with a latency
   that is the model's (a block of 64 samples on the way out), not the chip's; its fast attack is the

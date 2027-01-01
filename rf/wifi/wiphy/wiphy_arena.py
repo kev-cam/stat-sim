@@ -364,8 +364,10 @@ class Result:
 
     def heard_from(self, s, b):
         """What the reference's antenna heard of station s's transmission b: it is on the air the radio's
-        latency after the DAC, and read at the reference's first sampling instant after the path."""
-        want = heard_clock(b.c0 + TX_LATENCY, self.sc.distance(s))
+        latency after the DAC, and read at the reference's first sampling instant after the path.  A station
+        whose reference is off counts its own clocks, and its radio takes 4 samples and 1 ns more."""
+        ppm = self.sc.ppm[s]
+        want = heard_clock(b.c0 / (1 + ppm * 1e-6) + TX_LATENCY + (8.04 if ppm else 0), self.sc.distance(s))
         for h in self.heard:
             if h.c0 == want:
                 return h
@@ -806,30 +808,31 @@ def run_cfo(arena, rep, a):
                 psdu = to_dut(100, seq=10 * k + n + 1)
                 cases.append((t, psdu, rate))
                 t = sc.inject(t, psdu, rate) + 160.0
-        res = sc.run(arena, t + 100.0, "cfo_%g" % ppm)
+        res = sc.run(arena, t + 100.0, "cfo_%g" % ppm, fed=a.fed)
         got = {6: 0, 54: 0}
-        seen = []
+        seen, acks = [], 0
         for t0, psdu, rate in cases:
             b = next(x for x in res.ref if x.c0 == sc.clk(t0))
             end_there = heard_clock(b.c0, a.dist) + 2 * b.nominal
             got[rate] += any(p.kind == 1 and p.octets == psdu for p in res.host[0])
             ack = res.dac_after(0, end_there, within_us=60.0)
             heard = res.heard_from(0, ack) if ack is not None else None
+            acks += ack is not None
             if heard is not None and heard.ok:
                 seen.append(heard.cfo)
-        rows.append((ppm, got, seen))
+        rows.append((ppm, got, seen, acks))
         clean_line(rep, res, "streams %g ppm" % ppm)
+        fed_line(rep, res, "federated %g ppm" % ppm)
     hz = CHANNEL_HZ(a.channel)
     print("      the modem's reference off by so much against the reference station's, %g m apart; 2 frames at each rate" % a.dist)
     print("      %8s %10s  %-14s %-14s %s" % ("ppm", "kHz", "6 Mb/s: host", "54 Mb/s: host", "its ACKs as the reference measures their carrier"))
-    for ppm, got, seen in rows:
+    for ppm, got, seen, _ in rows:
         print("      %8g %10.1f  %-14s %-14s %s" % (ppm, ppm * hz / 1e9, "%d of 2" % got[6], "%d of 2" % got[54],
                                                     ("%d heard, %+.1f kHz" % (len(seen), sum(seen) / len(seen) / 1e3)) if seen else "none heard"))
-    inside = [(ppm, got) for ppm, got, _ in rows if abs(ppm) <= 2 * tolerance]
-    ok = all(got[6] == 2 and got[54] == 2 for _, got in inside)
-    beyond = [ppm for ppm, got, _ in rows if abs(ppm) > 2 * tolerance and (got[6] < 2 or got[54] < 2)]
-    worst = max([abs(sum(seen) / len(seen) - ppm * hz / 1e6) for ppm, _, seen in rows if seen], default=0.0)
-    rep.add(ok, "carrier offset", "every frame reaches the host with the carriers up to %g ppm apart (two stations each %g ppm off, the "
+    ok = all(got[6] == 2 and got[54] == 2 and len(seen) == acks == 4 for ppm, got, seen, acks in rows if abs(ppm) <= 2 * tolerance)
+    beyond = [ppm for ppm, got, _, _ in rows if abs(ppm) > 2 * tolerance and (got[6] < 2 or got[54] < 2)]
+    worst = max([abs(sum(seen) / len(seen) - ppm * hz / 1e6) for ppm, _, seen, _ in rows if seen], default=0.0)
+    rep.add(ok, "carrier offset", "every frame reaches the host, and every ACK the reference, with the carriers up to %g ppm apart (two stations each %g ppm off, the "
             "standard's tolerance in this band)%s; the reference measures the modem's own carrier within %.1f kHz of where its error "
             "puts it" % (2 * tolerance, tolerance, "" if ok else ": NOT so", worst / 1e3)
             + ("; frames are lost at %s ppm" % ", ".join("%g" % p for p in beyond) if beyond else ""))

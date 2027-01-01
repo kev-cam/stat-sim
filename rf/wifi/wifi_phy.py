@@ -422,6 +422,19 @@ def decode(samples, start=None, cfo_hz=None, noise_var=None):
     pilot_idx = np.array(PILOT_K) % N_FFT
     gain = np.abs(h[data_idx]) ** 2
 
+    # the sender's sampling clock is not ours: a line through the pilots' slopes so far (with an offset, which is the training's
+    # noise), used once it is four times what noise would give; steeper than 5e-4, 64 ppm, no two crystals are
+    drift = []
+    var = float(np.mean(np.abs(f1[used] - f2[used]) ** 2)) / 4 / max(float(np.sum(np.array(PILOT_K) ** 2 * np.abs(h[pilot_idx]) ** 2)), 1e-30)
+
+    def drifted(since):
+        if len(drift) < 3:
+            return 0.0
+        t, v = np.array(drift).T
+        t = t - t.mean()
+        a = np.sum(t * v) / np.sum(t * t)
+        return a * since if a * a * np.sum(t * t) > 16 * var and abs(a) < 5e-4 else 0.0
+
     def symbol(m, pilot_index):
         """Equalised data points of the m-th symbol after the long training field."""
         at = ltf1 + 128 + m * N_SYM + N_CP
@@ -429,8 +442,15 @@ def decode(samples, start=None, cfo_hz=None, noise_var=None):
             return None
         f = to_freq(x[at:at + 64])
         ref = np.array(PILOT_V) * PILOT_POLARITY[pilot_index % 127]
-        phase = np.angle(np.sum(f[pilot_idx] * np.conj(h[pilot_idx] * ref)))   # common phase error
-        return f[data_idx] * np.exp(-1j * phase) / np.where(gain > 0, h[data_idx], 1.0)
+        k, since = np.array(PILOT_K), m + 1.5
+        guess = drifted(since)
+        z = f[pilot_idx] * np.conj(h[pilot_idx] * ref) * np.exp(-1j * k * guess)
+        z = z * np.conj(np.sum(z))
+        down = np.sum(k * k * z.real)
+        drift.append((since, guess + (np.sum(k * z.imag) / down if down > 0 else 0.0)))
+        slope = drifted(since)
+        phase = np.angle(np.sum(f[pilot_idx] * np.conj(h[pilot_idx] * ref) * np.exp(-1j * k * slope)))   # common phase error
+        return f[data_idx] * np.exp(-1j * (phase + np.array(DATA_K) * slope)) / np.where(gain > 0, h[data_idx], 1.0)
 
     pts = symbol(0, 0)
     if pts is None:

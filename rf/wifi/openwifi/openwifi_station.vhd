@@ -68,6 +68,7 @@ library ieee;
     use ieee.std_logic_1164.all;
     use ieee.numeric_std.all;
 use work.openwifi_pkg.all;
+use work.wifi_air_pkg.all;
 
 entity openwifi_station is
     generic (
@@ -88,7 +89,7 @@ architecture live of openwifi_station is
     signal dac_valid : std_logic := '0';
     signal gain   : real := 73.0;
 begin
-    clock <= not clock after 12.5 ns;
+    clock <= not clock after wifi_half_clock(xo_ppm);
 
     count : process (clock)
     begin

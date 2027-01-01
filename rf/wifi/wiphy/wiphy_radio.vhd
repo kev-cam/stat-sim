@@ -32,9 +32,12 @@
 -- The chip's analog filters are left out: the spectral model applies them to a symbol that repeats, and
 -- a stream has none.  Set for a 20 MHz channel, the model's would take 0.2 dB off the outermost
 -- subcarriers on the way out and 0.6 dB on the way in.  The transmitter is silent between
--- transmissions (no carrier leakage or noise then), a station does not hear itself, and the sample
--- clock is every station's own 40 MHz with no error: the reference error xo_ppm moves the carrier
--- only, as in the chip model.
+-- transmissions (no carrier leakage or noise then), and a station does not hear itself.
+--
+-- The reference error xo_ppm moves the carrier and, as one crystal makes both, the sampling clock: `clock` has to run with that
+-- error (wifi_half_clock).  The air has 20 MS/s exactly, so the samples are brought to that on the way out and back to the
+-- clock's on the way in, each between its neighbours (wifi_taps_at).  That takes 0.2 us more each way.  Without an error there is
+-- none of it.
 --
 -- LOG: "T <clock> <i> <q>" for every DAC word, "P <clock> <dBm> <samples>" at the end of a transmission
 -- (its mean level at the pin), "G <clock> <dB>" when the receive gain changes, and a remark at the end.
@@ -84,6 +87,11 @@ end entity;
 
 architecture ad9361_stream of wiphy_radio is
     constant DF_LO : real := frequency * xo_ppm * 1.0e-6;       -- carrier error, Hz
+    constant OFF   : boolean := xo_ppm /= 0.0;
+    constant TS    : time := 4 * wifi_half_clock(xo_ppm);       -- between two samples of ours
+    constant RATE  : real := real(WIFI_TS / 1 fs) / real(TS / 1 fs);     -- samples of ours to one of the air's
+    constant RING  : natural := 64;
+    type iq_ring is array (0 to RING - 1) of iq_sample;
     signal pin_in, pin_out : rf_spectrum := spec_silent(1);
 begin
     pin_watch: process (ant'other)
@@ -135,6 +143,38 @@ begin
         variable locks : natural := 0;
         constant PERIOD : natural := integer(round(AD9361_AGC_PERIOD * WIFI_FS));
         variable promiser : integer := -1;
+        -- with a clock that is off: our samples and the air's, in rings
+        variable ours, airs : iq_ring := (others => IQ_ZERO);
+        variable t0, due : time := 0 ns;             -- of a transmission's first sample; of the event that is on its way
+        variable n_ours, n_valid, n_air, first : integer := 0;       -- last of ours, last that the modem gave, next of the air's
+        variable m_air : natural := 0;               -- next instant of the air's to be read
+        variable at : integer;
+        variable u : real;
+        type fraction is record
+            d : real;
+            h : wifi_taps;
+        end record;
+        variable fr_tx, fr_rx : fraction := (d => -1.0, h => (others => 0.0));
+
+        procedure between(r : in iq_ring; n : in integer; d : in real; f : inout fraction; v : out iq_sample) is
+            variable a : iq_sample := IQ_ZERO;
+            variable s : iq_sample;
+        begin
+            if abs(d - f.d) > 2.0e-4 then
+                f := (d => d, h => wifi_taps_at(d));
+            end if;
+            for j in f.h'range loop
+                s := r((n - WIFI_TAPS_BACK + j) mod RING);
+                a := (a.i + f.h(j) * s.i, a.q + f.h(j) * s.q);
+            end loop;
+            v := a;
+        end procedure;
+
+        -- the event of the block that is being gathered goes out then
+        impure function block_due return time is
+        begin
+            return t0 + (first + SPEC_N - 1 + WIFI_TAPS_AHEAD) * WIFI_TS + 1 ns;
+        end function;
 
         -- one settling step from a measured sub-block; true when it needed no more than 1 dB
         impure function adjust(p : real; clipped : boolean) return boolean is
@@ -190,7 +230,60 @@ begin
             sn := sin(th);
 
             -- the transmitter
-            if dac_valid = '1' then
+            if OFF then
+                if dac_valid = '1' and not tx_on then
+                    tx_on := true;
+                    blk0 := clk_n;
+                    t0 := now;
+                    ours := (others => IQ_ZERO);
+                    n_air := 0;
+                    first := 0;
+                end if;
+                if tx_on and (clk_n - blk0) mod 2 = 0 then
+                    n_ours := (clk_n - blk0) / 2;
+                    if dac_valid = '1' then
+                        n_valid := n_ours;
+                        ad9361_tx_sample(cfg, st_tx, (i => real(to_integer(dac_i)) * 16.0, q => real(to_integer(dac_q)) * 16.0), y);
+                        ours(n_ours mod RING) := (y.eh_re * cs - y.eh_im * sn, y.eh_re * sn + y.eh_im * cs);
+                        sent := sent + 1;
+                        p_acc := p_acc + y.eh_re * y.eh_re + y.eh_im * y.eh_im;
+                        p_n := p_n + 1;
+                        write(l, string'("T ") & integer'image(clk_n) & " " & integer'image(to_integer(dac_i)) & " "
+                                 & integer'image(to_integer(dac_q)));
+                        writeline(fl, l);
+                    else
+                        ours(n_ours mod RING) := IQ_ZERO;
+                    end if;
+                    while tx_on loop
+                        u := real(n_air) * RATE;
+                        at := integer(floor(u));
+                        exit when at + WIFI_TAPS_AHEAD > n_ours;
+                        if n_air = first then
+                            filled := n_valid >= at - WIFI_TAPS_AHEAD;
+                        end if;
+                        between(ours, at, u - floor(u), fr_tx, blk(n_air - first));
+                        n_air := n_air + 1;
+                        if n_air = first + SPEC_N then
+                            due := block_due;
+                            seq := seq + 1;
+                            if filled then
+                                pin_out <= transport wifi_event(blk, frequency, seq) after due - now;
+                            else
+                                pin_out <= transport spec_silent(seq) after due - now;
+                                tx_on := false;
+                                if p_n > 0 then
+                                    write(l, string'("P ") & integer'image(clk_n) & " " & real'image(wifi_w_dbm(p_acc / real(p_n))) & " "
+                                             & integer'image(p_n));
+                                    writeline(fl, l);
+                                end if;
+                                p_acc := 0.0;
+                                p_n := 0;
+                            end if;
+                            first := n_air;
+                        end if;
+                    end loop;
+                end if;
+            elsif dac_valid = '1' then
                 if not tx_on then
                     tx_on := true;
                     blk0 := clk_n;
@@ -210,7 +303,7 @@ begin
                          & integer'image(to_integer(dac_q)));
                 writeline(fl, l);
             end if;
-            if tx_on and clk_n >= blk0 + 2 * (SPEC_N - 1) then       -- the block's last sample is in
+            if not OFF and tx_on and clk_n >= blk0 + 2 * (SPEC_N - 1) then       -- the block's last sample is in
                 seq := seq + 1;
                 if filled then
                     pin_out <= wifi_event(blk, frequency, seq);
@@ -236,6 +329,10 @@ begin
             end if;
             if promiser < 0 then
                 null;
+            elsif OFF and due > now then             -- an event is on its way already
+                sv2vhdl.arena_pkg.arena_promise(promiser, due);
+            elsif OFF and tx_on then
+                sv2vhdl.arena_pkg.arena_promise(promiser, block_due);
             elsif tx_on then
                 sv2vhdl.arena_pkg.arena_promise(promiser, now + (blk0 + 2 * (SPEC_N - 1) - clk_n) * 25 ns);
             else
@@ -244,7 +341,16 @@ begin
 
             -- the receiver
             if clk_n mod 2 = 0 then
-                wifi_rx_sample(rxs, now, x, active);
+                if OFF then
+                    while 25 ns + m_air * WIFI_TS <= now loop
+                        wifi_rx_sample(rxs, 25 ns + m_air * WIFI_TS, airs(m_air mod RING), active);
+                        m_air := m_air + 1;
+                    end loop;
+                    u := real((now - 25 ns) / 1 fs) / real(WIFI_TS / 1 fs) - real(WIFI_TAPS_AHEAD);
+                    between(airs, integer(floor(u)), u - floor(u), fr_rx, x);
+                else
+                    wifi_rx_sample(rxs, now, x, active);
+                end if;
                 cfgv := cfg;
                 cfgv.rx_gain_db := gain;
                 ad9361_rx_sample(cfgv, st_rx, (eh_re => x.i * cs + x.q * sn, eh_im => x.q * cs - x.i * sn,

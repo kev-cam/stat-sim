@@ -10,6 +10,7 @@ library ieee;
 library nuand;
     use nuand.fifo_readwrite_p.all;
 library wlan;
+use work.wifi_air_pkg.all;
 
 entity wiphy_station is
     generic (
@@ -30,7 +31,7 @@ architecture live of wiphy_station is
     signal tx_pc, rx_pc : packet_control_t := PACKET_CONTROL_DEFAULT;
     signal tx_empty, tx_ready, rx_ready, tx_fifo_read, rx_fifo_write : std_logic;
 begin
-    clock <= not clock after 12.5 ns;
+    clock <= not clock after wifi_half_clock(xo_ppm);
     reset <= '1', '0' after 500 ns;
 
     count : process (clock)

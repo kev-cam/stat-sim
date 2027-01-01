@@ -47,8 +47,8 @@ NB is a build of nvc with the arena, `8100176d8` or later: older ones may hang w
   11: some 68 kHz); without it 60 ppm is right.  Two radios 25 ppm off each, the most 802.11g allows, may be 50 apart.
 - Long frames with an offset (2026-12-31): the receiver takes the sampling clock's error to be the carrier's, as it is with one crystal
   for both, and turns the subcarriers accordingly (`rot_after_fft.v`).  With both off by up to 25 ppm 1552 octets are right at 6, 24 and
-  54 Mb/s.  With the carrier alone off, which is what `wiphy_radio.vhd` does, 1552 octets are lost from 15 to 20 ppm on and 1200 at 25: the
-  tester's `full size` fails with `--ppm 20`.  That is our radio's fault, not openwifi's.
+  54 Mb/s, and in the arena at 20 ppm either way.  With the carrier alone off, which no crystal does, 1552 octets are lost from 15 to
+  20 ppm on and 1200 at 25.
 - The FCS is known 7.3 to 8.7 us after a frame's last sample, of the 16 there are until the ACK.
 
 ## The transmitter (2026-12-30)

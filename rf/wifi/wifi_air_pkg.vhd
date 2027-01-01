@@ -20,7 +20,10 @@
 -- receiver's own sampling instants: the sum of what each sender put on the air, each in its own time.
 -- Two senders whose blocks arrive at the same instant share a stream, which is right for them too.
 --
--- Not there: a sampling clock that differs from the sender's (a stream is read at the receiver's own
+-- Everything on the air has the same 20 MS/s.  A station whose own clock is off brings its samples to that and back with
+-- wifi_taps_at (../wiphy/wiphy_radio.vhd does).
+--
+-- Not there: a path's delay to less than a sample (a stream is read at the receiver's own
 -- sampling instants: what arrives counts from the next one), antennas that move while something is on
 -- the air, senders that do not close their transmissions, and more than WIFI_STREAMS senders on the
 -- air at once at one receiver (it counts what it could not place: lost, strays).  A receiver hears
@@ -43,6 +46,15 @@ package wifi_air_pkg is
     function wifi_channel_hz(channel : natural) return real;
     function wifi_dbm_w(dbm : real) return real;
     function wifi_w_dbm(w : real) return real;
+
+    -- half a period of a station's 40 MHz clock whose reference is off by ppm
+    function wifi_half_clock(ppm : real) return time;
+    -- The value between two samples, d (0 to 1) after x(n): the sum of taps(j) * x(n - WIFI_TAPS_BACK + j).  Least squares over
+    -- the 52 subcarriers: the error is 47 dB down where it is worst, half way between.
+    constant WIFI_TAPS_BACK  : natural := 11;
+    constant WIFI_TAPS_AHEAD : natural := 4;
+    type wifi_taps is array (0 to WIFI_TAPS_BACK + WIFI_TAPS_AHEAD) of real;
+    function wifi_taps_at(d : real) return wifi_taps;
 
     -- SPEC_N consecutive samples (sqrt(W)) as the event that carries them
     function wifi_event(x : spec_lines; freq : real; seq : positive) return rf_spectrum;
@@ -72,6 +84,70 @@ end package;
 
 package body wifi_air_pkg is
     constant QUIET : real := 1.0e-27;       -- W summed over a block: under this a block is silence (-240 dBm)
+
+    function wifi_half_clock(ppm : real) return time is
+    begin
+        return 12.5 ns / (1.0 + ppm * 1.0e-6);
+    end function;
+
+    constant BAND : real := 2.0 * 8.28 / 20.0;                      -- the signal's width, of the sampling rate
+    type square is array (wifi_taps'range, wifi_taps'range) of real;
+
+    function band_sinc(x : real) return real is
+    begin
+        if abs(x) < 1.0e-9 then
+            return BAND;
+        end if;
+        return sin(MATH_PI * BAND * x) / (MATH_PI * x);
+    end function;
+
+    -- of the correlation between the taps' samples, by Gauss and Jordan
+    function inverted return square is
+        variable a, b : square;
+        variable f : real;
+    begin
+        for i in a'range(1) loop
+            for j in a'range(2) loop
+                a(i, j) := band_sinc(real(i - j));
+                b(i, j) := 0.0;
+            end loop;
+            a(i, i) := a(i, i) + 1.0e-7;
+            b(i, i) := 1.0;
+        end loop;
+        for i in a'range(1) loop                                    -- (positive definite: no pivoting)
+            f := 1.0 / a(i, i);
+            for j in a'range(2) loop
+                a(i, j) := a(i, j) * f;
+                b(i, j) := b(i, j) * f;
+            end loop;
+            for k in a'range(1) loop
+                if k /= i then
+                    f := a(k, i);
+                    for j in a'range(2) loop
+                        a(k, j) := a(k, j) - f * a(i, j);
+                        b(k, j) := b(k, j) - f * b(i, j);
+                    end loop;
+                end if;
+            end loop;
+        end loop;
+        return b;
+    end function;
+    constant INV : square := inverted;
+
+    function wifi_taps_at(d : real) return wifi_taps is
+        variable r : wifi_taps;
+        variable h : wifi_taps := (others => 0.0);
+    begin
+        for j in r'range loop
+            r(j) := band_sinc(real(j - WIFI_TAPS_BACK) - d);
+        end loop;
+        for i in h'range loop
+            for j in r'range loop
+                h(i) := h(i) + INV(i, j) * r(j);
+            end loop;
+        end loop;
+        return h;
+    end function;
 
     function wifi_channel_hz(channel : natural) return real is
     begin

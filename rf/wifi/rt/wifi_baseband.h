@@ -327,8 +327,62 @@ static bool g_wide = false;                                             // decod
 
 struct Estimate { float re[K], im[K], g[K]; };
 
-static void equalise(const Lines &y, const Estimate &h, int pilot_index, float *re, float *im)
+// The sender's sampling clock is not ours: the symbols wander off, by more and more, and the lines turn in proportion to
+// their number.  A straight line through the pilots' slopes so far gives it (with an offset, which is the training's noise).  It is
+// used once it is four times what noise would give (var: of one slope).  Until then it does less than the noise, and to follow it
+// would only add to that.  Steeper than 5e-4 rad a line and symbol, 64 ppm, no two crystals are.
+struct Drift {
+    float var = 0;
+    double c = 0, x = 0, y = 0, xx = 0, xy = 0;
+    void add(double n, double slope) { c++, x += n, y += slope, xx += n * n, xy += n * slope; }
+    float slope(float n) const                                          // at symbol n
+    {
+        const double down = c * xx - x * x, up = c * xy - x * y;        // both c times the centred sums
+        return c > 2 && up * up > 16 * var * down * c && fabs(up) < 5e-4 * down ? (float)(up / down) * n : 0;
+    }
+};
+
+static void equalise(const Lines &y0, const Estimate &h, int pilot_index, float *re, float *im, Drift &drift)
 {
+    Lines y;
+    auto turn = [&](const Lines &from, float a) {                       // line k by -k a
+        const float c = cosf(a), s = sinf(a);
+        y.re[0] = from.re[0];
+        y.im[0] = from.im[0];
+        float cr = 1, ci = 0;
+        for (int k = 1; k <= 26; k++) {
+            const float t = cr * c - ci * s;
+            ci = cr * s + ci * c;
+            cr = t;
+            const float r = from.re[k], i = from.im[k], q = from.re[K - k], j = from.im[K - k];
+            y.re[k] = r * cr + i * ci;
+            y.im[k] = i * cr - r * ci;
+            y.re[K - k] = q * cr - j * ci;
+            y.im[K - k] = j * cr + q * ci;
+        }
+    };
+    const float n = pilot_index + 1.5f;                                 // symbols since the middle of the training
+    const float guess = drift.slope(n);
+    for (int k = 27; k < K - 26; k++)
+        y.re[k] = y.im[k] = 0;
+    turn(y0, guess);
+    {
+        static const int NO[4] = {-21, -7, 7, 21};
+        float zr[4], zi[4], sr = 0, si = 0, up = 0, down = 0;
+        for (int p = 0; p < 4; p++) {
+            const int k = T.pilot[p];
+            const float v = PV[p] * T.polarity[pilot_index % 127];
+            sr += zr[p] = v * (y.re[k] * h.re[k] + y.im[k] * h.im[k]);
+            si += zi[p] = v * (y.im[k] * h.re[k] - y.re[k] * h.im[k]);
+        }
+        for (int p = 0; p < 4; p++) {
+            up += NO[p] * (zi[p] * sr - zr[p] * si);
+            down += NO[p] * NO[p] * (zr[p] * sr + zi[p] * si);
+        }
+        drift.add(n, guess + (down > 0 ? up / down : 0));
+        if (drift.slope(n) != guess)
+            turn(y0, drift.slope(n));
+    }
     float cr = 0, ci = 0;
     const float pol = T.polarity[pilot_index % 127];
     for (int p = 0; p < 4; p++) {                                       // the pilots' common phase
@@ -408,6 +462,7 @@ struct Work { double t_dec = 0; std::vector<uint8_t> tx, bits; std::vector<int8_
 // what a receiver does with each symbol, up to soft bits
 struct Receiver {
     Estimate h;
+    Drift drift;
     float weight[48], mean, lim, err;
     const Rate *r;
     int octets, symbols;
@@ -423,7 +478,19 @@ struct Receiver {
             h.g[k] = p > 0 ? 1.0f / p : 0.0f;
         }
         float re[48], im[48];
-        equalise(y[2], h, 0, re, im);
+        float noise = 0, pilots = 1e-30f;
+        for (int u = 0; u < 52; u++) {
+            const int k = T.used[u];
+            const float a = y[0].re[k] - y[1].re[k], c = y[0].im[k] - y[1].im[k];
+            noise += (a * a + c * c) / 104;                             // a line's, in one symbol
+        }
+        for (int p = 0; p < 4; p++) {
+            const int k = T.pilot[p], no = p == 0 || p == 3 ? 21 : 7;
+            pilots += no * no * (h.re[k] * h.re[k] + h.im[k] * h.im[k]);
+        }
+        drift = Drift();
+        drift.var = noise / 2 / pilots;
+        equalise(y[2], h, 0, re, im, drift);
         int8_t s0[48];
         alignas(32) float b[288];
         uint8_t sig[24];
@@ -464,7 +531,7 @@ struct Receiver {
         const float km = T.kmod[bp], unit = 1.0f / km, top = (float)((1 << half) - 1);
         float re[48], im[48], u[48], v[48];
         alignas(32) float b[288];
-        equalise(y, h, s + 1, re, im);
+        equalise(y, h, s + 1, re, im, drift);
         for (int c = 0; c < 48; c++) {
             u[c] = re[c] * unit;
             v[c] = im[c] * unit;

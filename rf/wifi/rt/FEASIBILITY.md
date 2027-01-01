@@ -23,13 +23,13 @@ One core, us per 4 us symbol (median of 9 runs of 400 frames):
 
 | Mb/s | transmit | RF | receive | faster than real | same with IFFT, delay line, FFT |
 |---|---|---|---|---|---|
-| 6 | 0.06 | 0.22 | 0.17 | 8.9 | 6.0 |
-| 24 | 0.13 | 0.21 | 0.49 | 4.8 | 3.8 |
-| 54 | 0.18 | 0.21 | 1.20 | 2.5 | 2.2 |
+| 6 | 0.06 | 0.21 | 0.24 | 7.8 | 5.5 |
+| 24 | 0.13 | 0.21 | 0.55 | 4.4 | 3.6 |
+| 54 | 0.18 | 0.21 | 1.28 | 2.4 | 2.1 |
 
-- The receiver's software is the cost, not the RF.  For one link the spectral route saves half of a small part: 2.5
-  against 2.2.  Its case is many stations, where the RF grows with senders times receivers and the software does not.
-- 16 listeners each decoding every 54 Mb/s frame on 16 threads: 1.33 times real; 32: 0.71.
+- The receiver's software is the cost, not the RF.  For one link the spectral route saves half of a small part: 2.4
+  against 2.1.  Its case is many stations, where the RF grows with senders times receivers and the software does not.
+- 16 listeners each decoding every 54 Mb/s frame on 16 threads: 1.30 times real; 32: 0.71.
 - All pairs on a GPU (`../sym`, Quadro GP100, RF only, results left on the card): 64 stations 5.9 times real in windows
   of 16 ms, 2.2 in windows of 1 ms, 0.25 in windows of 64 us.  A GPU needs milliseconds of slack to be of use.
 

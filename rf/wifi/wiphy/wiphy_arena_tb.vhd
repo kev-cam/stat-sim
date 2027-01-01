@@ -110,11 +110,22 @@ begin
 
     stations_g : for s in S_LO to S_HI generate
         signal pos : rf_position := (XS(s), YS(s), 0.0);
+        signal clock : std_logic := '1';         -- its own, as far off as its carrier
+        signal clk_n : natural := 0;
         signal dac_i, dac_q, adc_i, adc_q : signed(15 downto 0) := (others => '0');
         signal dac_valid, adc_valid, tx_ota, tx_ota_req, gain_lock : std_logic := '0';
         signal tx_pc, rx_pc : packet_control_t := PACKET_CONTROL_DEFAULT;
         signal tx_empty, tx_ready, rx_ready, tx_fifo_read, rx_fifo_write : std_logic;
     begin
+        clock <= not clock after wifi_half_clock(PPM(s)) when not finished;
+
+        count : process (clock)
+        begin
+            if rising_edge(clock) then
+                clk_n <= clk_n + 1;
+            end if;
+        end process;
+
         host : entity wlan.wiphy_host
           generic map (
             SCRIPT => "sta" & integer'image(s) & ".script",

@@ -136,7 +136,7 @@ These go with both testers, and can be combined:
 | `--wpa "some passphrase"` | a WPA2 network, and the tests of the keys |
 | `--metres 40` | the distance; 10 if not given |
 | `--power -10` | the tester's transmit power in dBm; 0 if not given |
-| `--ppm 10` | the error of the device's carrier, but not of its sampling clock: see [below](#7-when-something-goes-wrong) |
+| `--ppm 20` | the error of the device's crystal: carrier and sampling clock, and its time with them |
 | `--channel 11` | 6 if not given |
 | `--beacon 100` | beacon interval in units of 1.024 ms; short if not given, because time is slow here |
 | `--linux`, `--tools`, `--root`, `--driver` | real Linux software in place of our scripts |
@@ -190,7 +190,7 @@ Go in this order, each step on the last:
 | nvc ends with an error | the message has the end of `nvc.log`; the whole is in the run's directory |
 | `time is up` | the tests did not get to their end in the simulated time: `--limit 800` allows more (ms).  If the device never answers, `tester.log` shows where it stopped |
 | many failures at once, at the fast rates | too far, or too little power: try `--metres 10 --power 0` |
-| long frames are lost with `--ppm`, `full size` fails | maybe not your design's fault.  A real crystal moves carrier and sampling clock together; our radio moves only the carrier.  A receiver that infers one from the other, as openwifi's does, is misled: with 1552 octets it fails from 15 to 20 ppm on, here only |
+| `ack time` is 0.4 us later with `--ppm` | the radio model's: it takes that long to bring the samples of a clock that is off to the channel's |
 | `ack time` differs from a board's | delays of board and converters are the model's, not yours; see [`openwifi/README.md`](openwifi/README.md) |
 
 What the tests themselves leave out is in [`tester/README.md`](tester/README.md#limits).  They were written from knowledge of the standard, not
